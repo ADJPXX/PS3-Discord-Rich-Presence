@@ -2,11 +2,10 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Threading;
-using Hardcodet.Wpf.TaskbarNotification;
 using PS3DiscordRichPresence.Helpers;
 using PS3DiscordRichPresence.Services;
+using Forms = System.Windows.Forms;
 
 namespace PS3DiscordRichPresence;
 
@@ -14,28 +13,33 @@ public partial class App
 {
     private readonly Func<Action<MonitorView>, CancellationToken, Task> _run;
     private readonly Func<Icon> _loadIcon;
+    private readonly Func<MainWindow> _createDashboard;
     private MonitorSession? _session;
     private DispatcherTimer? _timer;
-    private TaskbarIcon? _tray;
+    private Forms.NotifyIcon? _tray;
     private Icon? _icon;
     private MainWindow? _statusWindow;
     private MonitorView? _displayed;
     private long _retryTrayAfter;
+    private bool _dashboardUnavailable;
     private bool _closing;
     private bool _restarting;
 
     public App() : this(MonitorSession.RunAsync) { }
 
-    internal App(Func<Action<MonitorView>, CancellationToken, Task> run, Func<Icon>? loadIcon = null)
+    internal App(Func<Action<MonitorView>, CancellationToken, Task> run, Func<Icon>? loadIcon = null,
+        Func<MainWindow>? createDashboard = null)
     {
         _run = run;
         _loadIcon = loadIcon ?? IconHelper.GetTrayIcon;
+        _createDashboard = createDashboard ?? (() => new MainWindow());
     }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        System.Windows.Forms.Integration.WindowsFormsHost.EnableWindowsFormsInterop();
         _session = new MonitorSession(_run);
         _timer = new DispatcherTimer(DispatcherPriority.Background)
         {
@@ -45,57 +49,78 @@ public partial class App
         _timer.Start();
     }
 
-    internal TaskbarIcon? Tray => _tray;
+    internal Forms.NotifyIcon? Tray => _tray;
 
     private void RefreshView(object? sender, EventArgs e)
     {
         var view = _session?.Latest;
-        if (_closing || view is null)
+        if (_closing || _restarting || view is null)
             return;
 
-        if (view.UseTray)
+        if (!view.UseTray && !_dashboardUnavailable)
+        {
+            if (view == _displayed)
+                return;
+            try
+            {
+                ShowDashboard(view);
+                DisposeTray();
+                _displayed = view;
+                return;
+            }
+            catch (Exception error) when (error.GetBaseException() is DllNotFoundException)
+            {
+                // Keep the tray controls available if the WPF renderer cannot load.
+                System.Diagnostics.Trace.TraceError("Dashboard unavailable: {0}", error);
+                _dashboardUnavailable = true;
+            }
+        }
+
+        if (_tray is not null && view == _displayed)
+            return;
+        if (_tray is null && Environment.TickCount64 >= _retryTrayAfter)
+            CreateTray();
+        if (_tray is not null)
         {
             if (_statusWindow?.IsVisible == true)
                 _statusWindow.Hide();
-            if (_tray is null && Environment.TickCount64 >= _retryTrayAfter)
-                CreateTray();
-            if (_tray is not null && view != _displayed)
-            {
-                var tooltip = $"PS3 Discord Rich Presence\n{view.Warning ?? view.Message}";
-                _tray.ToolTipText = tooltip.Length <= 127 ? tooltip : tooltip[..126] + "…";
-            }
-        }
-        else if (view != _displayed)
-        {
-            DisposeTray();
-            ShowDashboard(view);
+            var status = _dashboardUnavailable ? "Dashboard unavailable. Restart the application." :
+                view.Warning ?? view.Message;
+            var tooltip = TrayText(status);
+            if (_tray.Text != tooltip)
+                _tray.Text = tooltip;
         }
         _displayed = view;
+    }
+
+    internal static string TrayText(string status)
+    {
+        var text = $"PS3 Discord Rich Presence\n{status}";
+        if (text.Length <= 127)
+            return text;
+        var end = char.IsHighSurrogate(text[125]) ? 125 : 126;
+        return text[..end] + "…";
     }
 
     private void CreateTray()
     {
         try
         {
-            var menu = new ContextMenu();
-            var edit = new MenuItem { Header = "Edit configuration" };
-            edit.Click += (_, _) =>
+            // Both components use the Windows message loop. Opening the menu must
+            // never create a WPF HwndTarget just to determine the cursor's DPI.
+            _icon = _loadIcon();
+            _tray = new Forms.NotifyIcon();
+            var menu = new Forms.ContextMenuStrip();
+            _tray.ContextMenuStrip = menu;
+            menu.Items.Add("Edit configuration", null, (_, _) =>
             {
                 if (ConfigurationEditor.TryOpen() is { } error)
-                    _tray?.ShowBalloonTip("Configuration", error, BalloonIcon.Warning);
-            };
-            menu.Items.Add(edit);
-            var reload = new MenuItem { Header = "Reload configuration" };
-            reload.Click += Reconnect;
-            menu.Items.Add(reload);
-            var exit = new MenuItem { Header = "Exit" };
-            exit.Click += RequestExit;
-            menu.Items.Add(exit);
-            _icon = _loadIcon();
-            _tray = new TaskbarIcon();
+                    _tray?.ShowBalloonTip(5000, "Configuration", error, Forms.ToolTipIcon.Warning);
+            });
+            menu.Items.Add("Reload configuration", null, Reconnect);
+            menu.Items.Add("Exit", null, RequestExit);
             _tray.Icon = _icon;
-            _tray.ContextMenu = menu;
-            _displayed = null;
+            _tray.Visible = true;
         }
         catch (Exception error) when (error is IOException or ArgumentException or ExternalException)
         {
@@ -109,7 +134,7 @@ public partial class App
     {
         if (_statusWindow is null)
         {
-            _statusWindow = new MainWindow();
+            _statusWindow = _createDashboard();
             _statusWindow.Closed += RequestExit;
             _statusWindow.ExitButton.Click += RequestExit;
             _statusWindow.ReconnectButton.Click += Reconnect;
@@ -119,7 +144,7 @@ public partial class App
             _statusWindow.Show();
     }
 
-    private async void Reconnect(object sender, RoutedEventArgs e) => await ReloadAsync();
+    private async void Reconnect(object? sender, EventArgs e) => await ReloadAsync();
 
     internal async Task ReloadAsync()
     {
@@ -129,17 +154,15 @@ public partial class App
         _restarting = true;
         _timer?.Stop();
         if (_statusWindow is not null)
-        {
             _statusWindow.ReconnectButton.IsEnabled = false;
-            _statusWindow.Hide();
-        }
         try
         {
-            await _session.StopAsync();
+            await _session.DisposeAsync();
             if (_closing)
                 return;
 
             _displayed = null;
+            _dashboardUnavailable = false;
             _retryTrayAfter = 0;
             _session = new MonitorSession(_run);
             _timer?.Start();
@@ -161,7 +184,7 @@ public partial class App
         try
         {
             if (_session is not null)
-                await _session.StopAsync();
+                await _session.DisposeAsync();
         }
         finally
         {
@@ -192,13 +215,16 @@ public partial class App
 
     private void DisposeTray()
     {
+        var tray = _tray;
+        _tray = null;
+        var menu = tray?.ContextMenuStrip;
         try
         {
-            _tray?.Dispose();
-            _tray = null;
+            tray?.Dispose();
         }
         finally
         {
+            menu?.Dispose();
             _icon?.Dispose();
             _icon = null;
         }

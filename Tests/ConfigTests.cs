@@ -57,8 +57,8 @@ public sealed class ConfigTests : IDisposable
             Valid
         ]);
         var notices = new List<(string Message, bool Hidden)>();
-        await ConfigService.ReadJsonAsync(ConfigPath, Poll, stop.Token,
-            (message, hidden) => notices.Add((message, hidden)),
+        await ConfigService.ReadJsonAsync(ConfigPath, Poll,
+            (message, hidden) => notices.Add((message, hidden)), stop.Token,
             (_, _) => Task.FromResult(snapshots.Dequeue()));
         Assert.Equal(new[] { false, true, false, true, true }, notices.Select(n => n.Hidden));
         Assert.Equal(notices[0].Message, notices[1].Message);
@@ -72,6 +72,11 @@ public sealed class ConfigTests : IDisposable
     [InlineData("""{"Ip":"YOUR_PS3_IP_HERE"}""", "Ip")]
     [InlineData("""{"Ip":null}""", "Ip")]
     [InlineData("""{"Ip":"console"}""", "Ip")]
+    [InlineData("""{"Ip":"127.1"}""", "Ip")]
+    [InlineData("""{"Ip":"123"}""", "Ip")]
+    [InlineData("""{"Ip":"010.0.0.1"}""", "Ip")]
+    [InlineData("""{"Ip":"[::1]:8080"}""", "Ip")]
+    [InlineData("""{"\uD800":false,"Ip":"127.0.0.1"}""", "JSON")]
     [InlineData("""{"Ip":"127.0.0.1","ClientId":0}""", "ClientId")]
     [InlineData("""{"Ip":"127.0.0.1","ClientId":"abc"}""", "ClientId")]
     public async Task InvalidSnapshotIsReportedAndRepaired(string invalid, string field)
@@ -88,6 +93,13 @@ public sealed class ConfigTests : IDisposable
         Assert.Contains(field, diagnostic);
         Assert.Equal("192.168.1.35", config.Ps3Ip);
     }
+
+    [Theory]
+    [InlineData("192.168.0.255")]
+    [InlineData("::1")]
+    [InlineData("2001:db8::a")]
+    public void FullAddressesRemainSupported(string address) =>
+        Assert.Equal(address, ConfigService.ParseAddress(address)?.ToString());
 
     [Fact]
     public async Task InvalidEncodingCanBeReplacedByExistingUtf16Config()

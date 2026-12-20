@@ -18,16 +18,16 @@ public static class ConfigService
     public static Task<Config> ReadJsonAsync(CancellationToken token, Action<string>? onWaiting = null) =>
         Task.Run(() => ReadJsonAsync(JsonPath, TimeSpan.FromSeconds(1), token, onWaiting), token);
 
-    internal static Task<Config> ReadJsonAsync(CancellationToken token, Action<string, bool> onWaiting) =>
-        Task.Run(() => ReadJsonAsync(JsonPath, TimeSpan.FromSeconds(1), token, onWaiting), token);
+    internal static Task<Config> ReadJsonAsync(Action<string, bool> onWaiting, CancellationToken token) =>
+        ReadJsonAsync(JsonPath, TimeSpan.FromSeconds(1), onWaiting, token);
 
     internal static Task<Config> ReadJsonAsync(
         string path, TimeSpan pollInterval, CancellationToken token, Action<string>? onWaiting = null,
         Func<string, CancellationToken, Task<string>>? readText = null) =>
-        ReadJsonAsync(path, pollInterval, token, (message, _) => onWaiting?.Invoke(message), readText);
+        ReadJsonAsync(path, pollInterval, (message, _) => onWaiting?.Invoke(message), token, readText);
 
     internal static async Task<Config> ReadJsonAsync(
-        string path, TimeSpan pollInterval, CancellationToken token, Action<string, bool> onWaiting,
+        string path, TimeSpan pollInterval, Action<string, bool> onWaiting, CancellationToken token,
         Func<string, CancellationToken, Task<string>>? readText = null)
     {
         readText ??= ReadSnapshotAsync;
@@ -44,9 +44,18 @@ public static class ConfigService
                     // On Windows this sharing mode excludes an in-place writer for the entire read.
                     var json = await readText(path, token).ConfigureAwait(false);
                     using var document = JsonDocument.Parse(json);
-                    hideToTray = ReadTrayPreference(document.RootElement);
-                    var config = document.RootElement.Deserialize<Config>();
-                    if (config is null || !IPAddress.TryParse(config.Ps3Ip, out var ip))
+                    Config? config;
+                    try
+                    {
+                        hideToTray = ReadTrayPreference(document.RootElement);
+                        config = document.RootElement.Deserialize<Config>();
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        // JsonDocument defers decoding escaped property names until access.
+                        throw new InvalidDataException("Invalid Unicode in configuration JSON.", ex);
+                    }
+                    if (config is null || ParseAddress(config.Ps3Ip) is not { } ip)
                         throw new InvalidDataException("Enter a valid IP address in Ip.");
                     if (config.ClientId <= 0)
                         throw new InvalidDataException("ClientId must be a positive integer.");
@@ -89,11 +98,22 @@ public static class ConfigService
 
             if (lastNotice != (message, hideToTray))
             {
-                onWaiting($"Waiting for configuration at {path}. {message}", hideToTray);
+                onWaiting($"{message} Waiting for configuration at {path}.", hideToTray);
                 lastNotice = (message, hideToTray);
             }
             await Task.Delay(pollInterval, token).ConfigureAwait(false);
         }
+    }
+
+    internal static IPAddress? ParseAddress(string? text)
+    {
+        if (!IPAddress.TryParse(text, out var ip))
+            return null;
+
+        // TryParse also accepts shortened and octal IPv4 addresses and [IPv6]:port.
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            return ip.ToString() == text ? ip : null;
+        return text.StartsWith('[') && !text.EndsWith(']') ? null : ip;
     }
 
     private static bool ReadTrayPreference(JsonElement root)

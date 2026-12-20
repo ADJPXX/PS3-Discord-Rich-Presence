@@ -1,6 +1,7 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace PS3DiscordRichPresence.Helpers;
 
@@ -8,17 +9,16 @@ public static class IconHelper
 {
     public static Icon GetTrayIcon()
     {
-        var assembly = Assembly.GetExecutingAssembly();
-
-        var resourceName = assembly.GetManifestResourceNames().FirstOrDefault(x => x.EndsWith("ps.ico", StringComparison.OrdinalIgnoreCase));
-
-        if (resourceName is null)
+        try
         {
-            throw new FileNotFoundException("Embedded icon resource was not found.");
+            using var stream = typeof(IconHelper).Assembly.GetManifestResourceStream("PS3DiscordRichPresence.Resources.ps.ico")
+                ?? throw new FileNotFoundException("Embedded icon resource was not found.");
+            return new Icon(stream);
         }
-
-        using var stream = assembly.GetManifestResourceStream(resourceName)!;
-
-        return new Icon(stream);
+        catch (Exception error) when (error is IOException or ArgumentException or ExternalException)
+        {
+            Trace.TraceWarning("Using the default application icon: {0}", error.Message);
+            return (Icon)SystemIcons.Application.Clone();
+        }
     }
 }

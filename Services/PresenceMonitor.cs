@@ -13,12 +13,14 @@ public interface IDiscordPresence
 
 internal sealed record PollResult(bool DiscordOnline, WebManReading Reading, string? Temperatures, string? DiscordDetail)
 {
+    internal const string OfflineLabel = "❌ Offline";
+
     public bool Ps3Online => Reading.Game is not null;
     private string ConsoleStatus => Ps3Online ? "✅ Online" :
-        Reading.Responded ? "Responded, no webMAN status" : "No response";
+        Reading.Responded ? "Responded, no webMAN status" : OfflineLabel;
 
     public string DisplayText =>
-        $"Discord: {(DiscordOnline ? "✅ Online" : "❌ Offline")}\n" +
+        $"Discord: {(DiscordOnline ? "✅ Online" : OfflineLabel)}\n" +
         $"PS3: {ConsoleStatus}" +
         (Temperatures is null ? string.Empty : $"\n{Temperatures}");
 
@@ -56,6 +58,7 @@ internal sealed class PresenceMonitor(
     internal async Task<PollResult> PollAsync(CancellationToken token)
     {
         var reading = await readStatus(token);
+        token.ThrowIfCancellationRequested();
         var game = reading.Game;
         var connected = discord.IsPipeConnected;
         if (!connected)
@@ -103,11 +106,18 @@ internal sealed class PresenceMonitor(
         if (connected)
         {
             var image = await getImage(game.TitleId, token);
+            token.ThrowIfCancellationRequested();
             var activity = new Activity(game.Name, game.TitleId, image, temperatures, _startedAt);
             if (activity != _lastConfirmed)
             {
                 connected = await discord.UpdateAsync(game, temperatures, image, _startedAt, token);
                 _lastConfirmed = connected ? activity : null;
+            }
+            else if (!discord.IsPipeConnected)
+            {
+                // The pipe may have closed while resolving the cover, even on a cache hit.
+                connected = false;
+                _lastConfirmed = null;
             }
         }
         return new PollResult(connected, reading, temperatures,

@@ -57,7 +57,7 @@ public sealed class HtmlParserService
         {
             IsOnMultiman = multiMan,
             IsOnXmb = explicitXmb || (!multiMan && !inGame && titleNode == null),
-            Name = "PlayStation 3"
+            Name = multiMan ? "multiMAN" : "PlayStation 3"
         };
         if (thermalNode != null)
         {

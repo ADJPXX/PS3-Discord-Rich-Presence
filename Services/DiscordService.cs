@@ -37,7 +37,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
     public string? LastError => _session?.ReadError ?? _lastError;
 
     public Task<bool> ConnectAsync(CancellationToken token) =>
-        RunAsync(ConnectCoreAsync, token, Timeout.InfiniteTimeSpan);
+        RunAsync(ConnectCoreAsync, Timeout.InfiniteTimeSpan, token);
 
     public Task<bool> ClearActivityAsync(CancellationToken token) => SetActivityAsync(null, token);
 
@@ -81,10 +81,10 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
 
     private Task<bool> SetActivityAsync(object? activity, CancellationToken token) =>
         RunAsync(ct => _session?.SetActivityAsync(activity, ct) ??
-            throw new IOException("No active Discord IPC session."), token, _timeout);
+            throw new IOException("No active Discord IPC session."), _timeout, token);
 
     // Keep the entire exchange together. A caller canceled while queuing does not own the session.
-    private async Task<bool> RunAsync(Func<CancellationToken, Task<bool>> operation, CancellationToken caller, TimeSpan timeout)
+    private async Task<bool> RunAsync(Func<CancellationToken, Task<bool>> operation, TimeSpan timeout, CancellationToken caller)
     {
         ObjectDisposedException.ThrowIf(_stopToken.IsCancellationRequested, this);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(caller, _stopToken);
@@ -116,6 +116,8 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
             }
 
             await DisconnectAsync().ConfigureAwait(false);
+            caller.ThrowIfCancellationRequested();
+            _stopToken.ThrowIfCancellationRequested();
             return false;
         }
         finally
@@ -293,7 +295,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
                         continue;
                     var accepted = Matches(root, "cmd", "SET_ACTIVITY") &&
                         (!root.TryGetProperty("evt", out var evt) || evt.ValueKind == JsonValueKind.Null);
-                    pending.Reply.TrySetResult(accepted ? null : DescribeError("SET_ACTIVITY rejeitado.", root));
+                    pending.Reply.TrySetResult(accepted ? null : DescribeError("Discord rejected SET_ACTIVITY.", root));
                 }
             }
             catch (OperationCanceledException) when (_end.IsCancellationRequested) { }
@@ -313,10 +315,18 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
                 root = data;
             var code = root.TryGetProperty("code", out var value) && value.ValueKind == JsonValueKind.Number &&
                        value.TryGetInt32(out var number) ? $" Code {number}." : "";
-            var message = root.TryGetProperty("message", out value) && value.ValueKind == JsonValueKind.String
-                ? LimitText(value.GetString()!).Replace('\r', ' ').Replace('\n', ' ').Trim()
-                : "";
-            return message.Length == 0 ? context + code : $"{context}{code} {message}";
+            if (!root.TryGetProperty("message", out value) || value.ValueKind != JsonValueKind.String)
+                return context + code;
+            try
+            {
+                var message = LimitText(value.GetString()!).Replace('\r', ' ').Replace('\n', ' ').Trim();
+                return message.Length == 0 ? context + code : $"{context}{code} {message}";
+            }
+            catch (InvalidOperationException)
+            {
+                // An invalid Unicode escape in a rejection must not fault the IPC reader.
+                return context + code;
+            }
         }
 
         private static bool Matches(JsonElement root, string name, string expected) =>

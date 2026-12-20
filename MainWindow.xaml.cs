@@ -74,11 +74,11 @@ public partial class MainWindow : Window
         Temperature.Visibility = string.IsNullOrWhiteSpace(Temperature.Text) ? Visibility.Collapsed : Visibility.Visible;
         ConsoleEndpoint.Text = view.ConsoleAddress ?? "No console address loaded";
         var idle = view.Phase == MonitorPhase.Connecting ? "Checking" : "Waiting";
-        SetConnection(ConsoleState, sample is null ? idle : sample.Ps3Online ? "Online" :
-            sample.Reading.Responded ? "Status unavailable" : "No response",
-            sample is null ? "SoftText" : sample.Ps3Online ? "Mint" : "Amber");
-        SetConnection(DiscordState, sample is null ? idle : sample.DiscordOnline ? "Online" : "Offline",
-            sample is null ? "SoftText" : sample.DiscordOnline ? "Mint" : "Coral");
+        if (sample is { Ps3Online: false, Reading.Responded: true })
+            SetConnection(ConsoleState, "Status unavailable", "Amber");
+        else
+            SetConnectionState(ConsoleState, sample?.Ps3Online, idle);
+        SetConnectionState(DiscordState, sample?.DiscordOnline, idle);
         DiscordEndpoint.Text = sample switch
         {
             { DiscordOnline: true, Ps3Online: true } => "Activity confirmed",
@@ -92,6 +92,17 @@ public partial class MainWindow : Window
             .Where(text => !string.IsNullOrWhiteSpace(text)));
         _monitorWarning = view.Warning;
         UpdateNotice();
+    }
+
+    private void SetConnectionState(TextBlock label, bool? online, string idle)
+    {
+        var (text, brush) = online switch
+        {
+            true => ("Online", "Mint"),
+            false => (PollResult.OfflineLabel, "Coral"),
+            null => (idle, "SoftText")
+        };
+        SetConnection(label, text, brush);
     }
 
     private void SetConnection(TextBlock label, string text, string brush)

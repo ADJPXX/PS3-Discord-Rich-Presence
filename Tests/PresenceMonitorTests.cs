@@ -31,6 +31,7 @@ public sealed class PresenceMonitorTests
         SetStatus(null, false, "webMAN did not return a readable status.");
         var first = await _monitor.PollAsync(Token);
         Assert.False(first.Ps3Online);
+        Assert.Equal("Discord: ✅ Online\nPS3: ❌ Offline", first.DisplayText);
         await _getImage.DidNotReceiveWithAnyArgs().Invoke(default, default);
         await _discord.DidNotReceiveWithAnyArgs().UpdateAsync(null!, null, "", null, default);
 
@@ -40,6 +41,20 @@ public sealed class PresenceMonitorTests
 
         Assert.True(next.Ps3Online);
         await _discord.Received(1).UpdateAsync(game, null, "cover", _clock.GetUtcNow().UtcDateTime, Token);
+    }
+
+    [Fact]
+    public async Task BothOfflineConnectionsUseTheSameRedCrossAndKeepDiagnostics()
+    {
+        _discord.IsPipeConnected.Returns(false);
+        _discord.ConnectAsync(Token).Returns(false);
+        _discord.LastError.Returns("Discord pipe unavailable.");
+        SetStatus(null, false, "Console timed out.");
+
+        var result = await _monitor.PollAsync(Token);
+
+        Assert.Equal("Discord: ❌ Offline\nPS3: ❌ Offline", result.DisplayText);
+        Assert.Equal("Console timed out.\nDiscord pipe unavailable.", result.Describe(null));
     }
 
     [Fact]
@@ -91,7 +106,7 @@ public sealed class PresenceMonitorTests
 
         Assert.True(result.Ps3Online);
         Assert.False(result.DiscordOnline);
-        Assert.Contains("PS3: ✅ Online", result.DisplayText);
+        Assert.Equal("Discord: ❌ Offline\nPS3: ✅ Online", result.DisplayText);
         await _getImage.DidNotReceiveWithAnyArgs().Invoke(default, default);
     }
 
@@ -110,6 +125,36 @@ public sealed class PresenceMonitorTests
         SetStatus(game);
         await _monitor.PollAsync(Token);
         await _discord.Received(1).UpdateAsync(game, null, "cover", _clock.GetUtcNow().UtcDateTime, Token);
+    }
+
+    [Fact]
+    public async Task SwitchingFromXmbToMultiManRestartsTheActivityClock()
+    {
+        var parser = new HtmlParserService();
+        const string status = "<a href='/cpursx.ps3?up'>CPU: 54°C RSX: 55°C</a>";
+        SetStatus(parser.Parse(status));
+        await _monitor.PollAsync(Token);
+        _clock.Now = _clock.Now.AddMinutes(5);
+        var manager = parser.Parse(status + "<a href='/search/mmCM'>mmCM</a>");
+        SetStatus(manager);
+        await _monitor.PollAsync(Token);
+        await _discord.Received(1).UpdateAsync(manager!, Arg.Any<string?>(), "cover", _clock.Now.UtcDateTime, Token);
+    }
+
+    [Fact]
+    public async Task PipeClosedDuringCoverLookupDoesNotConfirmStaleActivity()
+    {
+        var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
+        SetStatus(game);
+        await _monitor.PollAsync(Token);
+        _getImage(game.TitleId, Token).Returns(_ =>
+        {
+            _discord.IsPipeConnected.Returns(false);
+            return Task.FromResult("cover");
+        });
+        var result = await _monitor.PollAsync(Token);
+        Assert.False(result.DiscordOnline);
+        Assert.DoesNotContain("confirmed", result.Describe(null), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

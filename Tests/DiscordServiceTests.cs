@@ -254,6 +254,22 @@ public sealed class DiscordServiceTests
     }
 
     [Fact]
+    public async Task BrokenUnicodeInDiscordErrorDoesNotTerminateMonitoring()
+    {
+        var pipe = new ScriptedPipe();
+        await using var service = Service(pipe);
+        await ConnectAsync(service, pipe);
+        var clear = service.ClearActivityAsync(default);
+        var request = await pipe.SentAsync();
+        var reply = """{"evt":"ERROR","nonce":"NONCE","data":{"code":4001,"message":"\uD800"}}""";
+        pipe.Enqueue(1, Encoding.UTF8.GetBytes(reply.Replace("NONCE", request.Nonce)));
+        Assert.False(await clear.WaitAsync(Guard));
+        Assert.False(service.IsPipeConnected);
+        Assert.True(pipe.Closed);
+        Assert.NotNull(service.LastError);
+    }
+
+    [Fact]
     public async Task BrokenWriteIsNotReportedAsDeliveredAndCanReconnect()
     {
         var first = new ScriptedPipe();
@@ -269,6 +285,20 @@ public sealed class DiscordServiceTests
         var clear = service.ClearActivityAsync(default);
         second.Acknowledge(await second.SentAsync());
         Assert.True(await clear.WaitAsync(Guard));
+    }
+
+    [Fact]
+    public async Task CallerCancellationWinsWhenOpeningTheLastPipeAlsoFails()
+    {
+        using var cancel = new CancellationTokenSource();
+        await using var service = new DiscordService(ClientId, (index, _) =>
+        {
+            if (index == 9)
+                cancel.Cancel();
+            throw new IOException("Disconnected");
+        }, Guard);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ConnectAsync(cancel.Token));
+        Assert.False(service.IsPipeConnected);
     }
 
     [Fact]

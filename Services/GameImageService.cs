@@ -51,12 +51,13 @@ public sealed class GameImageService : IDisposable
                 var url = $"https://art.gametdb.com/ps3/cover/{region}/{id}.jpg";
                 using var response = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead,
                     linked.Token).ConfigureAwait(false);
+                linked.Token.ThrowIfCancellationRequested();
                 if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                     continue;
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    Trace.TraceWarning("Capa GameTDB: HTTP {0}.", (int)response.StatusCode);
+                    Trace.TraceWarning("GameTDB cover: HTTP {0}.", (int)response.StatusCode);
                     break;
                 }
                 if (response.StatusCode == HttpStatusCode.NoContent || response.Content.Headers.ContentLength == 0)
@@ -72,9 +73,11 @@ public sealed class GameImageService : IDisposable
                 break;
             }
         }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            Trace.TraceWarning("Timed out while searching GameTDB for the cover.");
+            Trace.TraceWarning(deadline.IsCancellationRequested
+                ? "Timed out while searching GameTDB for the cover."
+                : "GameTDB canceled the cover request.");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {

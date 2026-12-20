@@ -4,7 +4,7 @@ Display the activity of a physical PlayStation 3 on Discord. The Windows applica
 
 ## Features
 
-- Detects the XMB, multiMAN and the running game when webMAN provides that information.
+- Detects the XMB, multiMAN and the running game when webMAN provides that information. Switching from the XMB to multiMAN starts a new activity timer.
 - Publishes the current game title to Discord Rich Presence.
 - Looks up game cover art by title ID and uses the registered `xmb` image as a fallback with the built-in Discord application.
 - Reads CPU and RSX temperatures for the status window and activity when enabled.
@@ -25,25 +25,25 @@ HEN and CFW configurations are supported when the webMAN web server is active. R
 1. Find your PS3 IP address under **Settings → Network Settings → Connection Status List** on the console.
 2. Download `PS3DiscordRichPresence.exe` from the [latest release](https://github.com/ADJPXX/PS3-Discord-Rich-Presence/releases).
 3. Put the executable in a folder where your Windows user can create files, then run it.
-4. On the first launch, the application creates `PS3config.json` beside the executable and waits for a valid PS3 IP. Edit the `Ip` value and save the file as UTF-8.
+4. On first launch, the app starts in the notification area and creates `PS3config.json` beside the executable. Right-click the tray icon, choose **Edit configuration**, enter your PS3 address in `Ip` and save the file as UTF-8. The app checks the file every second while it waits for valid settings.
 
-For example:
+   This example opens the dashboard once the settings are valid.
 
-```json
-{
-  "Ip": "192.168.1.35",
-  "hidetotray": false
-}
-```
+   ```json
+   {
+     "Ip": "192.168.1.35",
+     "hidetotray": false
+   }
+   ```
 
-The application accepts a bare IP address. Do not add `http://`, a port or a webMAN path. The default Discord application ID and the other settings have built-in values, so `Ip` is the only required setting.
+   Only `Ip` is required. Enter the full address without `http://`, a port or a webMAN path. Use four decimal numbers without leading zeros for IPv4. IPv6 addresses are also supported.
 
-5. Keep Discord Desktop open. With the example configuration, the dashboard opens automatically. On the PS3 home menu, **Overview** shows **XMB**. When Discord accepts the update, its connection card reads **Activity confirmed**.
+5. Keep Discord Desktop open. On the PS3 home menu, **Overview** shows **XMB**. When Discord accepts the update, its connection card reads **Activity confirmed**.
 6. Start a game. The next successful poll updates the title and, when available, its cover image.
 
 ## Configuration
 
-The configuration file is `PS3config.json` beside the executable. Choose **Edit configuration** in the dashboard or the tray icon's right-click menu to open it in Notepad. After saving, choose **Reconnect** in the dashboard or **Reload configuration** in the tray menu to apply your changes. Restarting also reads the file.
+Choose **Edit configuration** in the dashboard or the tray icon's right-click menu to open `PS3config.json` in Notepad. Once monitoring has started, save your edits and choose **Reconnect** in the dashboard or **Reload configuration** in the tray menu. The app stops the previous session before applying the new settings.
 
 | Property | Default | Description |
 | --- | --- | --- |
@@ -64,13 +64,30 @@ The application also accepts larger polling intervals, within the limit supporte
 - In tray mode, the monitor runs in the background, including during setup and connection errors. To open the dashboard, set `hidetotray` to `false`, save and select **Reload configuration**.
 - **Exit** stops the monitor, waits for pending work to finish, releases its resources and closes the application.
 
-The tray icon tooltip shows the current top-line status. The status window also distinguishes an unreachable console, an HTTP response without a recognized webMAN status and a confirmed Discord activity.
+If Windows cannot load a required dashboard DLL, the tray menu remains available. Choose **Reload configuration** to retry or **Exit** to close the app.
 
-The app preserves the existing Discord activity through the first four consecutive unsuccessful PS3 reads. On the fifth failed read, it asks Discord to remove the activity. If the console responds again, it publishes the current state.
+### Connection status
+
+The app checks Discord and the PS3 independently. Hover over the tray icon or open **Diagnostics** to see the latest result. The example below shows both connections offline.
+
+```text
+Discord: ❌ Offline
+PS3: ❌ Offline
+```
+
+| Connection | Overview | Tray tooltip and Diagnostics |
+| --- | --- | --- |
+| Discord connected or PS3 activity detected | Online | ✅ Online |
+| Discord disconnected or PS3 unreachable | ❌ Offline | ❌ Offline |
+| PS3 responded without a usable webMAN reading | Status unavailable | Responded, no webMAN status |
+
+A warning can take priority over the connection summary in the tray tooltip. **Diagnostics** keeps the connection details and any warning together.
+
+The PS3 status changes on the first failed check. The app keeps the last Discord activity through four consecutive failed readings. On the fifth, it asks Discord to clear the activity if connected. It retries until Discord confirms removal or a valid PS3 reading arrives.
 
 ## Troubleshooting
 
-### The PS3 shows “No response”
+### The PS3 shows “❌ Offline”
 
 From the same PC, open `http://<PS3-IP>/cpursx.ps3` in a browser, replacing `<PS3-IP>` with the address in `PS3config.json`. The app requests that webMAN endpoint directly and allows 12 seconds for the response.
 
@@ -79,9 +96,9 @@ From the same PC, open `http://<PS3-IP>/cpursx.ps3` in a browser, replacing `<PS
 
 ### The PS3 responds, but webMAN status is unavailable
 
-Read the diagnostic below the PS3 status. It shows the HTTP error, body timeout or unrecognized page detail. Confirm that `/cpursx.ps3` displays the webMAN status page.
+Open **Diagnostics** to see the HTTP error, body timeout or unrecognized page detail. Confirm that `/cpursx.ps3` displays the webMAN status page.
 
-### Discord shows offline
+### Discord shows “❌ Offline”
 
 Open Discord Desktop in the same Windows session as the monitor. Use the IPC message in **Diagnostics** to distinguish a missing Discord pipe, access denied and a rejected handshake. If you configured a custom `ClientId`, verify it or remove that property to use the default application.
 
@@ -99,14 +116,14 @@ The app looks up cover art on GameTDB by the title ID. Temporary lookup failures
 
 ## Build and tests
 
-The project targets .NET 10 and WPF. On Windows with the .NET 10 SDK installed, run these commands from the repository root:
+The project targets .NET 10. The dashboard uses WPF. The tray icon and its right-click menu use Windows Forms so that opening the menu does not require a WPF rendering window. Run the following commands from the repository root on Windows with the .NET 10 SDK installed.
 
 ```powershell
 dotnet restore .\PS3DiscordRichPresence.sln
 dotnet test .\PS3DiscordRichPresence.sln -c Release --no-restore
 ```
 
-The xUnit suite uses NSubstitute and local test doubles for configuration files, HTTP, Discord IPC, Windows named pipes and the WPF dispatcher. The release workflow runs the suite before publishing a self-contained, single-file `win-x64` executable. End users do not need to install the .NET runtime separately.
+The xUnit suite uses temporary configuration files, simulated HTTP responses, NSubstitute, local named pipes and the desktop UI. It checks offline and mixed connection states, invalid webMAN readings, repeated tray menu openings, dashboard recovery, reloading and shutdown. The release workflow runs the suite before publishing a self-contained, single-file `win-x64` executable. End users do not need to install the .NET runtime separately.
 
 ## Contributing
 

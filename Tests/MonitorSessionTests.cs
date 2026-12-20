@@ -54,6 +54,22 @@ public sealed class MonitorSessionTests
         Assert.True(session.Completion.IsCompletedSuccessfully);
     }
 
+    [Fact]
+    public async Task ThrowingCancellationCallbackDoesNotBreakExitOrReload()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var session = new MonitorSession(async (_, token) =>
+        {
+            token.Register(() => throw new IOException("Failed to interrupt transport"));
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, token);
+        });
+        await entered.Task.WaitAsync(Guard);
+        await session.StopAsync().WaitAsync(Guard);
+        Assert.True(session.Completion.IsCompletedSuccessfully);
+        await session.DisposeAsync();
+    }
+
     [Theory]
     [InlineData(null, true)]
     [InlineData(true, true)]

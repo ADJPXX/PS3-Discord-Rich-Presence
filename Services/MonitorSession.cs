@@ -15,7 +15,7 @@ internal sealed record MonitorView(bool UseTray, string Message, string? Warning
     internal DateTimeOffset? CheckedAt { get; init; }
 }
 
-internal sealed class MonitorSession
+internal sealed class MonitorSession : IAsyncDisposable
 {
     private readonly CancellationTokenSource _stop = new();
     private readonly object _stopLock = new();
@@ -49,6 +49,8 @@ internal sealed class MonitorSession
         });
     }
 
+    public ValueTask DisposeAsync() => new(StopAsync());
+
     internal Task StopAsync()
     {
         lock (_stopLock)
@@ -61,6 +63,12 @@ internal sealed class MonitorSession
         {
             await _stop.CancelAsync().ConfigureAwait(false);
         }
+        catch (AggregateException error)
+        {
+            // Cancellation has already been requested. Still drain the worker before
+            // allowing the dispatcher to exit or start a replacement session.
+            Trace.TraceError("Monitor cancellation callback failed: {0}", error);
+        }
         finally
         {
             await _worker.ConfigureAwait(false);
@@ -70,8 +78,8 @@ internal sealed class MonitorSession
 
     internal static async Task RunAsync(Action<MonitorView> publish, CancellationToken token)
     {
-        var config = await ConfigService.ReadJsonAsync(token, (message, hideToTray) =>
-            publish(new MonitorView(hideToTray, message) { Phase = MonitorPhase.Setup }));
+        var config = await ConfigService.ReadJsonAsync((message, hideToTray) =>
+            publish(new MonitorView(hideToTray, message) { Phase = MonitorPhase.Setup }), token);
         token.ThrowIfCancellationRequested();
         // Remember the preference even if a service constructor fails before the first poll.
         publish(new MonitorView(config.HideToTray, "Connecting to the PS3 and Discord.") { ConsoleAddress = config.Ps3Ip });

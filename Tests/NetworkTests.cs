@@ -46,6 +46,7 @@ public sealed class NetworkTests
 
         var manager = Assert.IsType<GameInfo>(parser.Parse(Game + "<a href='/search/mmCM'>mmCM</a>" + Thermal));
         Assert.True(manager.IsOnMultiman);
+        Assert.Equal("multiMAN", manager.Name);
         Assert.False(manager.IsOnXmb);
         Assert.Null(manager.TitleId);
 
@@ -75,6 +76,13 @@ public sealed class NetworkTests
         var limitedPermissions = Assert.IsType<GameInfo>(parser.Parse(
             "<a href='/games.ps3'>MEM: 2763 KB</a>" + Thermal));
         Assert.False(limitedPermissions.IsOnXmb);
+    }
+
+    [Fact]
+    public void ExcessiveNestingReturnsAnUnavailableReading()
+    {
+        var html = string.Concat(Enumerable.Repeat("<div>", 300)) + Thermal;
+        Assert.Null(new HtmlParserService().Parse(html));
     }
 
     [Fact]
@@ -350,6 +358,14 @@ public sealed class NetworkTests
         clock.Advance(TimeSpan.FromMinutes(2));
         Assert.EndsWith("/US/BCUS98111.jpg", await images.GetImageAsync("BCUS98111"));
         Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task CoverTransportCancellationUsesFallbackWithoutStoppingTheMonitor()
+    {
+        var handler = new Handler((_, _) => throw new TaskCanceledException("Connection aborted"));
+        using var images = new GameImageService(handler, fallbackAsset: "xmb");
+        Assert.Equal("xmb", await images.GetImageAsync("BCUS98111"));
     }
 
     [Fact]

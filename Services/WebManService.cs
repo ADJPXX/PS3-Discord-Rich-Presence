@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Net;
 using System.Net.Http;
 using System.Text;
 using PS3DiscordRichPresence.Models;
@@ -19,7 +18,7 @@ public sealed class WebManService : IDisposable
     public WebManService(Config config, HttpMessageHandler? handler = null, TimeSpan? timeout = null)
     {
         ArgumentNullException.ThrowIfNull(config);
-        if (!IPAddress.TryParse(config.Ps3Ip, out var address))
+        if (ConfigService.ParseAddress(config.Ps3Ip) is not { } address)
             throw new ArgumentException("Invalid PS3 IP address.", nameof(config));
 
         _root = new UriBuilder(Uri.UriSchemeHttp, address.ToString()).Uri;
