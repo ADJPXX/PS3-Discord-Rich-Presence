@@ -35,11 +35,12 @@ public sealed class GameImageService : IDisposable
         if (!HtmlParserService.IsTitleId(titleId))
             return "xmb";
 
-        var id = titleId!.ToUpperInvariant();
         var cached = Volatile.Read(ref _lastImage);
-        if (cached?.TitleId == id && cached.ExpiresAt > _clock.GetUtcNow())
+        if (cached != null && cached.TitleId.Equals(titleId, StringComparison.OrdinalIgnoreCase) &&
+            cached.ExpiresAt > _clock.GetUtcNow())
             return cached.Image;
 
+        var id = titleId!.ToUpperInvariant();
         var image = _fallbackAsset ?? id.ToLowerInvariant();
         var lifetime = TimeSpan.FromMinutes(1);
         using var deadline = new CancellationTokenSource(_budget, _clock);

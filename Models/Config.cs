@@ -9,6 +9,7 @@ public class Config
     [JsonPropertyName("Ip")]
     public string? Ps3Ip { get; set; } = "YOUR_PS3_IP_HERE";
 
+    public bool AutoDetectIp { get; set; } = true;
     public long ClientId { get; set; } = DefaultClientId;
     public int UpdateIntervalSeconds { get; set; } = 3;
     public int ReconnectIntervalSeconds { get; set; } = 10;

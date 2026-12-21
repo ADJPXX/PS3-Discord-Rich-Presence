@@ -302,8 +302,8 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
             catch (ObjectDisposedException) when (_end.IsCancellationRequested) { }
             catch (Exception ex) when (IsTransportFailure(ex) || ex is OperationCanceledException)
             {
-                _readError = ex.Message;
-                Trace.TraceWarning($"Discord IPC read ended: {ex.Message}");
+                _readError = ex is OperationCanceledException ? "Timed out receiving a Discord IPC frame." : ex.Message;
+                Trace.TraceWarning($"Discord IPC read ended: {_readError}");
             }
         }
 
@@ -338,7 +338,13 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                await pipe.ReadExactlyAsync(header, token).ConfigureAwait(false);
+                // An idle session is normal. Once any byte arrives, bound the whole frame.
+                int received = await pipe.ReadAsync(header, token).ConfigureAwait(false);
+                if (received == 0)
+                    throw new EndOfStreamException("Discord closed the IPC connection.");
+                using var frame = CancellationTokenSource.CreateLinkedTokenSource(token);
+                frame.CancelAfter(timeout);
+                await pipe.ReadExactlyAsync(header.AsMemory(received), frame.Token).ConfigureAwait(false);
                 var opcode = BinaryPrimitives.ReadInt32LittleEndian(header);
                 var length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
                 if (length < 0 || length > MaxPayload)
@@ -346,7 +352,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
                 if (opcode is not (1 or 2 or 3 or 4))
                     throw new InvalidDataException("Unknown IPC opcode.");
                 var data = new byte[length];
-                await pipe.ReadExactlyAsync(data, token).ConfigureAwait(false);
+                await pipe.ReadExactlyAsync(data, frame.Token).ConfigureAwait(false);
                 if (opcode == 2)
                 {
                     const string closed = "Discord closed the session (CLOSE).";
@@ -357,9 +363,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
                 }
                 if (opcode == 3)
                 {
-                    using var pongDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    pongDeadline.CancelAfter(timeout);
-                    await WriteAsync(4, data, pongDeadline.Token).ConfigureAwait(false);
+                    await WriteAsync(4, data, frame.Token).ConfigureAwait(false);
                 }
                 else if (opcode == 1)
                 {

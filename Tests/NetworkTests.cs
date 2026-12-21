@@ -86,6 +86,17 @@ public sealed class NetworkTests
     }
 
     [Fact]
+    public void SyscallsDisabledNoticeDoesNotHideTheRunningGame()
+    {
+        var parser = new HtmlParserService();
+        var html = "<h1>CFW syscalls already disabled</h1>" + Game.Replace(" target='_blank'", "") + Thermal;
+        var result = Assert.IsType<GameInfo>(parser.Parse(html));
+        Assert.False(result.IsOnXmb);
+        Assert.Equal("BCUS98111", result.TitleId);
+        Assert.Equal("Ratchet & Clank", result.Name);
+    }
+
+    [Fact]
     public void TemperatureKeepsTheReportedUnits()
     {
         var game = Assert.IsType<GameInfo>(new HtmlParserService().Parse(
@@ -125,9 +136,13 @@ public sealed class NetworkTests
     {
         var expected = new Uri("http://[::1]/cpursx.ps3");
         var body = new TrackingContent(Game + Thermal);
-        var probe = new TrackingContent("");
+        var probe = new TrackingContent(Thermal);
+        var content = new Queue<HttpContent>([body, probe, new TrackingContent("<html>Router</html>")]);
         var handler = new Handler((request, _) =>
-            Reply(request.RequestUri == expected ? body : probe, HttpStatusCode.OK));
+        {
+            Assert.Equal(expected, request.RequestUri);
+            return Reply(content.Dequeue(), HttpStatusCode.OK);
+        });
         using (var service = new WebManService(new Config { Ps3Ip = "::1" }, handler))
         {
             Assert.Equal("BCUS98111", (await service.GetGameInfoAsync())?.TitleId);
@@ -135,6 +150,7 @@ public sealed class NetworkTests
             Assert.Equal(1, handler.Calls);
             Assert.True(await service.IsPS3OnlineAsync());
             Assert.True(probe.Disposed);
+            Assert.False(await service.IsPS3OnlineAsync());
         }
         Assert.True(handler.Disposed);
     }

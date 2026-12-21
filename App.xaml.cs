@@ -38,6 +38,12 @@ public partial class App
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // PresentationNative can first request its C++ runtime during process exit.
+        // Load the bundled copy while the extraction directory still exists. It must
+        // remain loaded through native teardown, beyond WPF's OnExit callback.
+        if (!NativeLibrary.TryLoad("vcruntime140_cor3.dll", typeof(Application).Assembly,
+                DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32, out _))
+            System.Diagnostics.Trace.TraceWarning("The WPF C++ runtime could not be preloaded.");
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         System.Windows.Forms.Integration.WindowsFormsHost.EnableWindowsFormsInterop();
         _session = new MonitorSession(_run);
@@ -118,6 +124,19 @@ public partial class App
                     _tray?.ShowBalloonTip(5000, "Configuration", error, Forms.ToolTipIcon.Warning);
             });
             menu.Items.Add("Reload configuration", null, Reconnect);
+            menu.Items.Add("Copy diagnostics", null, (_, _) =>
+            {
+                if (_session?.Latest is not { } view)
+                    return;
+                try
+                {
+                    Forms.Clipboard.SetText(view.Report);
+                }
+                catch (ExternalException)
+                {
+                    _tray?.ShowBalloonTip(5000, "Diagnostics", "Clipboard is busy. Try again.", Forms.ToolTipIcon.Warning);
+                }
+            });
             menu.Items.Add("Exit", null, RequestExit);
             _tray.Icon = _icon;
             _tray.Visible = true;

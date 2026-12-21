@@ -13,6 +13,8 @@ internal sealed record MonitorView(bool UseTray, string Message, string? Warning
     internal PollResult? Sample { get; init; }
     internal string? ConsoleAddress { get; init; }
     internal DateTimeOffset? CheckedAt { get; init; }
+    internal string Report => string.Join("\n\n", new[] { Message, Details, Warning }
+        .Where(text => !string.IsNullOrWhiteSpace(text)));
 }
 
 internal sealed class MonitorSession : IAsyncDisposable
@@ -78,8 +80,9 @@ internal sealed class MonitorSession : IAsyncDisposable
 
     internal static async Task RunAsync(Action<MonitorView> publish, CancellationToken token)
     {
+        await using var discovery = new ConsoleDiscovery();
         var config = await ConfigService.ReadJsonAsync((message, hideToTray) =>
-            publish(new MonitorView(hideToTray, message) { Phase = MonitorPhase.Setup }), token);
+            publish(new MonitorView(hideToTray, message) { Phase = MonitorPhase.Setup }), discovery, token);
         token.ThrowIfCancellationRequested();
         // Remember the preference even if a service constructor fails before the first poll.
         publish(new MonitorView(config.HideToTray, "Connecting to the PS3 and Discord.") { ConsoleAddress = config.Ps3Ip });
@@ -87,25 +90,24 @@ internal sealed class MonitorSession : IAsyncDisposable
         // The built-in Discord application registers "xmb". Custom applications may have per-title assets.
         using var images = new GameImageService(fallbackAsset: config.ClientId == Config.DefaultClientId ? "xmb" : null);
         await using var discord = new DiscordService(config.ClientId);
-        var monitor = new PresenceMonitor(config, discord, webMan.ReadStatusAsync, images.GetImageAsync, TimeProvider.System);
+        var monitor = new PresenceMonitor(config, discord,
+            ct => webMan.ReadWithDiscoveryAsync(config, discovery, ConfigService.JsonPath, ct),
+            images.GetImageAsync, TimeProvider.System);
         await RunPollingAsync(config, new StartupService().ApplyStartupSetting, monitor.PollAsync, publish, token);
     }
 
     internal static async Task RunPollingAsync(Config config, Action<Config> applyStartup,
-        Func<CancellationToken, Task<PollResult>> poll, Action<MonitorView> publish, CancellationToken token,
+        Func<CancellationToken, Action<PollResult>, Task<PollResult>> poll, Action<MonitorView> publish, CancellationToken token,
         Func<TimeSpan, CancellationToken, Task>? wait = null)
     {
         wait ??= Task.Delay;
-        var failures = 0;
         var warning = ConfigureStartup(config, applyStartup);
         publish(new MonitorView(config.HideToTray, "Connecting to the PS3 and Discord.", warning)
         {
             ConsoleAddress = config.Ps3Ip
         });
-        while (true)
+        void PublishReading(PollResult result)
         {
-            token.ThrowIfCancellationRequested();
-            var result = await poll(token);
             publish(new MonitorView(config.HideToTray, result.DisplayText, warning, result.Describe(config.Ps3Ip))
             {
                 Phase = MonitorPhase.Monitoring,
@@ -113,24 +115,17 @@ internal sealed class MonitorSession : IAsyncDisposable
                 CheckedAt = DateTimeOffset.UtcNow,
                 ConsoleAddress = config.Ps3Ip
             });
-            var seconds = config.UpdateIntervalSeconds;
-            if (result.DiscordOnline && result.Ps3Online)
-            {
-                failures = 0;
-            }
-            else if (result.Ps3Online)
-            {
-                failures = 0;
-                seconds = config.ReconnectIntervalSeconds;
-            }
-            else
-            {
-                // Preserve the first five probes. Back off during sustained outages.
-                failures = Math.Min(8, failures + 1);
-                var multiplier = 1 << Math.Max(0, failures - 5);
-                var ceiling = Math.Max(60, config.ReconnectIntervalSeconds);
-                seconds = (int)Math.Min(ceiling, (long)config.ReconnectIntervalSeconds * multiplier);
-            }
+        }
+
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var result = await poll(token, PublishReading);
+            token.ThrowIfCancellationRequested();
+            PublishReading(result);
+            // Keep checking at the configured interval even after hours with the PS3 off.
+            var seconds = result.DiscordOnline && result.Ps3Online
+                ? config.UpdateIntervalSeconds : config.ReconnectIntervalSeconds;
             await wait(TimeSpan.FromSeconds(seconds), token);
         }
     }

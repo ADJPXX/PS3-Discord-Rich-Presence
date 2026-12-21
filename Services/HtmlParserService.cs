@@ -23,7 +23,12 @@ public sealed class HtmlParserService
         if (string.IsNullOrWhiteSpace(html) || html.Length > MaxPageLength)
             return null;
 
-        var document = new HtmlDocument { OptionMaxNestedChildNodes = 128 };
+        var document = new HtmlDocument
+        {
+            OptionMaxNestedChildNodes = 128,
+            OptionUseIdAttribute = false,
+            OptionCheckSyntax = false
+        };
         try
         {
             document.LoadHtml(html);
@@ -36,20 +41,38 @@ public sealed class HtmlParserService
             return null;
         }
 
-        var root = document.DocumentNode;
-        var thermalNode = root.SelectSingleNode("//a[@href='/cpursx.ps3?up']");
-        var memory = root.Descendants("a").FirstOrDefault(n =>
-            n.GetAttributeValue("href", "") is "/games.ps3" or "/browser.ps3$slaunch" &&
-            Text(n).StartsWith("MEM:", StringComparison.OrdinalIgnoreCase));
-        var explicitXmb = memory != null && Text(memory).Contains("(XMB)", StringComparison.OrdinalIgnoreCase);
-        var inGame = !explicitXmb && (memory != null || root.Descendants("a").Any(IsExitLink));
-        var candidates = root.Descendants("a").Where(n =>
-            n.GetAttributeValue("target", "").Equals("_blank", StringComparison.OrdinalIgnoreCase));
-        var titleNode = candidates.FirstOrDefault(IsGameLink);
-        if (titleNode == null && (thermalNode != null || inGame))
-            titleNode = candidates.FirstOrDefault(n => IsRetailId(Text(n)));
+        // Visit anchors once. The game link can precede the temperature and XMB markers.
+        HtmlNode? thermalNode = null, titleNode = null, legacyTitle = null;
+        bool hasMemory = false, explicitXmb = false, hasExit = false, multiMan = false;
+        foreach (var link in document.DocumentNode.Descendants("a"))
+        {
+            var href = link.GetAttributeValue("href", "");
+            if (href == "/cpursx.ps3?up")
+                thermalNode ??= link;
+            if (href is "/games.ps3" or "/browser.ps3$slaunch")
+            {
+                var memory = Text(link);
+                if (memory.StartsWith("MEM:", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasMemory = true;
+                    explicitXmb |= memory.Contains("(XMB)", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            hasExit |= IsExitLink(href);
+            multiMan |= href.Contains("mmCM", StringComparison.OrdinalIgnoreCase);
+            if (titleNode != null)
+                continue;
+            if (href.EndsWith("-ver.xml", StringComparison.OrdinalIgnoreCase) && IsGameLink(link))
+                titleNode = link;
+            else if (legacyTitle == null && link.GetAttributeValue("target", "").Equals("_blank", StringComparison.OrdinalIgnoreCase)
+                     && IsRetailId(Text(link)))
+                legacyTitle = link;
+        }
 
-        var multiMan = !explicitXmb && root.SelectSingleNode("//a[contains(@href, 'mmCM')]") != null;
+        var inGame = !explicitXmb && (hasMemory || hasExit);
+        if (thermalNode != null || inGame)
+            titleNode ??= legacyTitle;
+        multiMan &= !explicitXmb;
         if (thermalNode == null && titleNode == null && !multiMan && !inGame && !explicitXmb)
             return null;
 
@@ -81,7 +104,7 @@ public sealed class HtmlParserService
         {
             if (sibling.NodeType == HtmlNodeType.Comment)
                 continue;
-            if (sibling.Name is "br" or "hr" || sibling == thermalNode || IsExitLink(sibling))
+            if (sibling.Name is "br" or "hr" || sibling == thermalNode || IsExitLink(sibling.GetAttributeValue("href", "")))
                 break;
             var name = Text(sibling);
             if (name.Length == 0)
@@ -100,9 +123,8 @@ public sealed class HtmlParserService
             .EndsWith($"/{id}-ver.xml", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsExitLink(HtmlNode node)
+    private static bool IsExitLink(string href)
     {
-        var href = node.GetAttributeValue("href", "");
         var end = href.IndexOfAny(['?', '#']);
         return (end < 0 ? href : href[..end]).EndsWith("/xmb.ps3$exit", StringComparison.OrdinalIgnoreCase);
     }

@@ -127,7 +127,7 @@ public sealed class DesktopLifetimeTests
                 Assert.Contains("Startup warning", tray.Text);
                 firstMenu = Assert.IsType<Forms.ContextMenuStrip>(tray.ContextMenuStrip);
                 var items = firstMenu.Items.OfType<Forms.ToolStripMenuItem>().ToArray();
-                Assert.Equal(new[] { "Edit configuration", "Reload configuration", "Exit" },
+                Assert.Equal(new[] { "Edit configuration", "Reload configuration", "Copy diagnostics", "Exit" },
                     items.Select(item => item.Text));
                 for (var i = 0; i < 10; i++)
                 {

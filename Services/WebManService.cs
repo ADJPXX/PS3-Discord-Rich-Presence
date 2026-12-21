@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using PS3DiscordRichPresence.Models;
@@ -10,10 +11,10 @@ public sealed record WebManReading(GameInfo? Game, bool Responded, string? Detai
 
 public sealed class WebManService : IDisposable
 {
-    private readonly Uri _root;
-    private readonly Uri _status;
+    private Uri _status;
     private readonly HttpClient _httpClient;
     private readonly HtmlParserService _parser = new();
+    private int _misses;
 
     public WebManService(Config config, HttpMessageHandler? handler = null, TimeSpan? timeout = null)
     {
@@ -21,50 +22,86 @@ public sealed class WebManService : IDisposable
         if (ConfigService.ParseAddress(config.Ps3Ip) is not { } address)
             throw new ArgumentException("Invalid PS3 IP address.", nameof(config));
 
-        _root = new UriBuilder(Uri.UriSchemeHttp, address.ToString()).Uri;
-        _status = new Uri(_root, "/cpursx.ps3");
-        _httpClient = new HttpClient(handler ?? new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
-        {
-            Timeout = timeout ?? TimeSpan.FromSeconds(12),
-            MaxResponseContentBufferSize = HtmlParserService.MaxPageLength
-        };
-        _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0");
+        _status = StatusUri(address);
+        _httpClient = CreateClient(handler, timeout ?? TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(4));
     }
 
-    public async Task<bool> IsPS3OnlineAsync(CancellationToken cancellationToken = default)
+    internal async Task<WebManReading> ReadWithDiscoveryAsync(Config config, ConsoleDiscovery discovery,
+        string path, CancellationToken token)
     {
-        try
+        var reading = await ReadStatusAsync(token).ConfigureAwait(false);
+        if (!config.AutoDetectIp || reading.Game != null)
         {
-            using var response = await _httpClient.GetAsync(_root, HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            return response.IsSuccessStatusCode;
+            _misses = 0;
+            await discovery.ResetAsync().ConfigureAwait(false);
+            return reading;
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+
+        _misses = Math.Min(2, _misses + 1);
+        if (_misses < 2)
+            return reading;
+
+        var found = discovery.Check(config.Ps3Ip, token);
+        if (found != null)
         {
-            return false;
+            // The search may have taken several seconds. Confirm the page is still live.
+            var endpoint = StatusUri(found);
+            var verified = await ReadPageAsync(_httpClient, endpoint, _parser, true, token).ConfigureAwait(false);
+            if (verified.Game == null)
+                return reading with { Detail = $"{reading.Detail} Could not confirm webMAN at {found}." };
+            var error = await ConfigService.SaveAddressAsync(path, config.Ps3Ip, found, token).ConfigureAwait(false);
+            if (error != null)
+                return reading with { Detail = $"{reading.Detail} {error}" };
+            _status = endpoint;
+            config.Ps3Ip = found.ToString();
+            _misses = 0;
+            await discovery.ResetAsync().ConfigureAwait(false);
+            return verified;
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            Trace.TraceWarning("webMAN probe: {0}", ex.Message);
-            return false;
-        }
+
+        return reading with { Detail = $"{reading.Detail} {discovery.Notice}" };
     }
+
+    internal static Uri StatusUri(IPAddress address) =>
+        new UriBuilder(Uri.UriSchemeHttp, address.ToString(), 80, "/cpursx.ps3").Uri;
+
+    internal static HttpClient CreateClient(HttpMessageHandler? handler, TimeSpan timeout, TimeSpan connectTimeout)
+    {
+        var client = new HttpClient(handler ?? new SocketsHttpHandler
+        {
+            UseProxy = false,
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            ConnectTimeout = connectTimeout
+        })
+        {
+            Timeout = timeout,
+            MaxResponseContentBufferSize = HtmlParserService.MaxPageLength
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0");
+        return client;
+    }
+
+    public async Task<bool> IsPS3OnlineAsync(CancellationToken cancellationToken = default) =>
+        (await ReadStatusAsync(cancellationToken).ConfigureAwait(false)).Game != null;
 
     public async Task<GameInfo?> GetGameInfoAsync(CancellationToken cancellationToken = default) =>
         (await ReadStatusAsync(cancellationToken).ConfigureAwait(false)).Game;
 
-    public async Task<WebManReading> ReadStatusAsync(CancellationToken cancellationToken = default)
+    public Task<WebManReading> ReadStatusAsync(CancellationToken cancellationToken = default) =>
+        ReadPageAsync(_httpClient, _status, _parser, false, cancellationToken);
+
+    internal static async Task<WebManReading> ReadPageAsync(HttpClient client, Uri status, HtmlParserService parser,
+        bool discovery, CancellationToken cancellationToken)
     {
         // ResponseHeadersRead allows us to distinguish a reachable endpoint from an unreadable body.
         // The caller's budget must cover both headers and the bounded content read.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_httpClient.Timeout);
+        deadline.CancelAfter(client.Timeout);
         var responded = false;
         try
         {
-            using var response = await _httpClient.GetAsync(_status, HttpCompletionOption.ResponseHeadersRead,
+            using var response = await client.GetAsync(status, HttpCompletionOption.ResponseHeadersRead,
                 deadline.Token).ConfigureAwait(false);
             responded = true;
             deadline.Token.ThrowIfCancellationRequested();
@@ -87,7 +124,11 @@ public sealed class WebManService : IDisposable
                 return Unavailable(true, $"Invalid encoding in the status page. {ex.Message}");
             }
 
-            var game = _parser.Parse(html);
+            if (discovery && (!html.Contains("webMAN", StringComparison.OrdinalIgnoreCase) ||
+                              !html.Contains("/cpursx.ps3?up", StringComparison.OrdinalIgnoreCase)))
+                return Unavailable(true, "Missing webMAN identifiers.");
+
+            var game = parser.Parse(html);
             deadline.Token.ThrowIfCancellationRequested();
             return game is null
                 ? Unavailable(true, "The response does not contain a recognized webMAN status page.")
@@ -95,20 +136,22 @@ public sealed class WebManService : IDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return Unavailable(responded, $"Timed out after {_httpClient.Timeout.TotalSeconds:g} s.");
+            return Unavailable(responded, $"Timed out contacting webMAN (limit {client.Timeout.TotalSeconds:g} s).");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
             cancellationToken.ThrowIfCancellationRequested();
             return Unavailable(responded, $"Communication failed. {ex.Message}");
         }
-    }
 
-    private WebManReading Unavailable(bool responded, string detail)
-    {
-        var message = $"{_status} — {detail}";
-        Trace.TraceWarning(message);
-        return new WebManReading(null, responded, message);
+        WebManReading Unavailable(bool reached, string detail)
+        {
+            if (discovery)
+                return new WebManReading(null, reached, null);
+            var message = $"{status} — {detail}";
+            Trace.TraceWarning(message);
+            return new WebManReading(null, reached, message);
+        }
     }
 
     private static Encoding GetEncoding(string? charset, ReadOnlySpan<byte> bytes)

@@ -78,9 +78,13 @@ public partial class MainWindow : Window
             SetConnection(ConsoleState, "Status unavailable", "Amber");
         else
             SetConnectionState(ConsoleState, sample?.Ps3Online, idle);
-        SetConnectionState(DiscordState, sample?.DiscordOnline, idle);
+        if (sample?.CheckingDiscord == true)
+            SetConnection(DiscordState, "Checking", "SoftText");
+        else
+            SetConnectionState(DiscordState, sample?.DiscordOnline, idle);
         DiscordEndpoint.Text = sample switch
         {
+            { CheckingDiscord: true } => "Waiting for Discord",
             { DiscordOnline: true, Ps3Online: true } => "Activity confirmed",
             { DiscordOnline: true } => "Connected via local IPC",
             { DiscordOnline: false } => "See Diagnostics for details",
@@ -88,8 +92,7 @@ public partial class MainWindow : Window
         };
         LastCheck.Text = view.CheckedAt is { } checkedAt
             ? $"Checked {checkedAt.ToLocalTime().ToString("T", CultureInfo.CurrentCulture)}" : string.Empty;
-        StatusMessage.Text = string.Join("\n\n", new[] { view.Message, view.Details, view.Warning }
-            .Where(text => !string.IsNullOrWhiteSpace(text)));
+        StatusMessage.Text = view.Report;
         _monitorWarning = view.Warning;
         UpdateNotice();
     }

@@ -18,8 +18,8 @@ public static class ConfigService
     public static Task<Config> ReadJsonAsync(CancellationToken token, Action<string>? onWaiting = null) =>
         Task.Run(() => ReadJsonAsync(JsonPath, TimeSpan.FromSeconds(1), token, onWaiting), token);
 
-    internal static Task<Config> ReadJsonAsync(Action<string, bool> onWaiting, CancellationToken token) =>
-        ReadJsonAsync(JsonPath, TimeSpan.FromSeconds(1), onWaiting, token);
+    internal static Task<Config> ReadJsonAsync(Action<string, bool> onWaiting, ConsoleDiscovery discovery, CancellationToken token) =>
+        ReadJsonAsync(JsonPath, TimeSpan.FromSeconds(1), onWaiting, token, discovery: discovery);
 
     internal static Task<Config> ReadJsonAsync(
         string path, TimeSpan pollInterval, CancellationToken token, Action<string>? onWaiting = null,
@@ -28,7 +28,7 @@ public static class ConfigService
 
     internal static async Task<Config> ReadJsonAsync(
         string path, TimeSpan pollInterval, Action<string, bool> onWaiting, CancellationToken token,
-        Func<string, CancellationToken, Task<string>>? readText = null)
+        Func<string, CancellationToken, Task<string>>? readText = null, ConsoleDiscovery? discovery = null)
     {
         readText ??= ReadSnapshotAsync;
         (string Message, bool HideToTray)? lastNotice = null;
@@ -55,11 +55,25 @@ public static class ConfigService
                         // JsonDocument defers decoding escaped property names until access.
                         throw new InvalidDataException("Invalid Unicode in configuration JSON.", ex);
                     }
-                    if (config is null || ParseAddress(config.Ps3Ip) is not { } ip)
+                    if (config is null)
                         throw new InvalidDataException("Enter a valid IP address in Ip.");
                     if (config.ClientId <= 0)
                         throw new InvalidDataException("ClientId must be a positive integer.");
 
+                    var ip = ParseAddress(config.Ps3Ip);
+                    if (ip == null && config.AutoDetectIp && discovery != null)
+                    {
+                        ip = discovery.Check(config.Ps3Ip, token);
+                        if (ip == null)
+                            throw new InvalidDataException($"{discovery.Notice} Enter a valid IP address in Ip.");
+                        if (await SaveAddressAsync(path, config.Ps3Ip, ip, token).ConfigureAwait(false) is { } error)
+                            throw new InvalidDataException(error);
+                        continue; // Read back the committed file, including other settings.
+                    }
+                    if (discovery != null)
+                        await discovery.ResetAsync().ConfigureAwait(false);
+                    if (ip == null)
+                        throw new InvalidDataException("Enter a valid IP address in Ip.");
                     config.Ps3Ip = ip.ToString();
                     config.HideToTray = hideToTray;
                     config.UpdateIntervalSeconds = Math.Clamp(config.UpdateIntervalSeconds, 3, MaximumDelaySeconds);
@@ -152,6 +166,44 @@ public static class ConfigService
             throw new InvalidDataException("The file changed while it was being read.");
         using var reader = new StreamReader(new MemoryStream(bytes), StrictUtf8, detectEncodingFromByteOrderMarks: true);
         return reader.ReadToEnd();
+    }
+
+    internal static async Task<string?> SaveAddressAsync(string path, string? previous, IPAddress address,
+        CancellationToken token)
+    {
+        var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            // Preserve unknown keys, legacy settings and edits to unrelated fields.
+            var snapshot = await ReadSnapshotAsync(path, token).ConfigureAwait(false);
+            var config = JsonSerializer.Deserialize<Config>(snapshot);
+            if (config == null || !config.AutoDetectIp || config.Ps3Ip != previous)
+                return "The IP or discovery setting changed. Reload configuration.";
+            var json = System.Text.Json.Nodes.JsonNode.Parse(snapshot)!.AsObject();
+            json["Ip"] = address.ToString();
+            var updated = json.ToJsonString(TemplateOptions);
+            if (StrictUtf8.GetByteCount(updated) > MaximumFileBytes)
+                return "Saving the new IP would exceed the 64 KiB limit.";
+            await File.WriteAllTextAsync(staging, updated, StrictUtf8, token).ConfigureAwait(false);
+            if (await ReadSnapshotAsync(path, token).ConfigureAwait(false) != snapshot)
+                return "Configuration changed during discovery. Reload configuration.";
+            token.ThrowIfCancellationRequested();
+            File.Move(staging, path, overwrite: true);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or
+                                      ArgumentException or InvalidOperationException or InvalidDataException)
+        {
+            return $"Could not save the detected PS3 address. {ex.Message}";
+        }
+        finally
+        {
+            try { File.Delete(staging); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                System.Diagnostics.Trace.TraceWarning("Failed to remove temporary configuration: {0}", ex.Message);
+            }
+        }
     }
 
     internal static async Task InstallTemplateAsync(string path, CancellationToken token)

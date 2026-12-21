@@ -224,6 +224,27 @@ public sealed class DiscordServiceTests
     }
 
     [Fact]
+    public async Task IdlePipeIsAllowedButPartialFrameExpiresAndCanReconnect()
+    {
+        var first = new ScriptedPipe();
+        var next = new ScriptedPipe();
+        var pipes = new Queue<Stream>([first, next]);
+        await using var service = new DiscordService(ClientId, (_, _) => Task.FromResult(pipes.Dequeue()),
+            TimeSpan.FromMilliseconds(350));
+        await ConnectAsync(service, first);
+        await Task.Delay(550);
+        Assert.True(service.IsPipeConnected);
+        first.Header(1, 42);
+        using var guard = new CancellationTokenSource(Guard);
+        while (service.IsPipeConnected)
+            await Task.Delay(20, guard.Token);
+        Assert.Contains("Timed out", service.LastError);
+        await ConnectAsync(service, next);
+        Assert.Equal(1, first.CloseCount);
+        Assert.Null(service.LastError);
+    }
+
+    [Fact]
     public async Task IdleReaderAnswersPingBeforeNextCommand()
     {
         var pipe = new ScriptedPipe();

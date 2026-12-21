@@ -175,6 +175,28 @@ public sealed class PresenceMonitorTests
     }
 
     [Fact]
+    public async Task NewActivityIsVisibleBeforeDiscordHandshakeCompletes()
+    {
+        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
+        SetStatus(game);
+        _discord.IsPipeConnected.Returns(false);
+        _discord.ConnectAsync(Token).Returns(ready.Task);
+        PollResult? early = null;
+        var poll = _monitor.PollAsync(Token, value => early = value);
+        Assert.False(poll.IsCompleted);
+        Assert.True(early!.CheckingDiscord);
+        Assert.Same(game, early.Reading.Game);
+        Assert.Contains("PS3: ✅ Online", early.DisplayText);
+        Assert.DoesNotContain("confirmed", early.Describe(null));
+        ready.SetResult(false);
+        var final = await poll;
+        Assert.False(final.CheckingDiscord);
+        Assert.False(final.DiscordOnline);
+        Assert.True(final.Ps3Online);
+    }
+
+    [Fact]
     public async Task AbruptCancellationOfStatusReadSkipsAllOutputs()
     {
         using var stop = new CancellationTokenSource();

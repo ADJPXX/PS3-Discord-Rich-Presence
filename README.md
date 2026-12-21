@@ -8,7 +8,8 @@ Display the activity of a physical PlayStation 3 on Discord. The Windows applica
 - Publishes the current game title to Discord Rich Presence.
 - Looks up game cover art by title ID and uses the registered `xmb` image as a fallback with the built-in Discord application.
 - Reads CPU and RSX temperatures for the status window and activity when enabled.
-- Reconnects to Discord and the PS3, with longer delays during extended outages.
+- Reconnects at the configured interval and can find webMAN again if the router changes the PS3's IPv4 address.
+- Shows newly detected games while Discord is still connecting or checking the cover.
 - Shows the current activity, console address, connection states and time of the last check in a resizable desktop dashboard.
 
 ## Requirements
@@ -22,10 +23,10 @@ HEN and CFW configurations are supported when the webMAN web server is active. R
 
 ## Getting started
 
-1. Find your PS3 IP address under **Settings → Network Settings → Connection Status List** on the console.
+1. Turn on the PS3 and make sure the webMAN MOD web server is active.
 2. Download `PS3DiscordRichPresence.exe` from the [latest release](https://github.com/ADJPXX/PS3-Discord-Rich-Presence/releases).
 3. Put the executable in a folder where your Windows user can create files, then run it.
-4. On first launch, the app starts in the notification area and creates `PS3config.json` beside the executable. Right-click the tray icon, choose **Edit configuration**, enter your PS3 address in `Ip` and save the file as UTF-8. The app checks the file every second while it waits for valid settings.
+4. The first launch creates `PS3config.json` beside the executable and starts automatic discovery in the notification area. To enter the IP manually, check **Settings → Network Settings → Connection Status List** on the PS3. Right-click the tray icon, choose **Edit configuration**, enter the address in `Ip` and save as UTF-8. The app checks for edits every second during setup.
 
    This example opens the dashboard once the settings are valid.
 
@@ -36,7 +37,7 @@ HEN and CFW configurations are supported when the webMAN web server is active. R
    }
    ```
 
-   Only `Ip` is required. Enter the full address without `http://`, a port or a webMAN path. Use four decimal numbers without leading zeros for IPv4. IPv6 addresses are also supported.
+   If entering `Ip` manually, use the full address without `http://`, a port or a webMAN path. Use four decimal numbers without leading zeros for IPv4. IPv6 addresses are also supported.
 
 5. Keep Discord Desktop open. On the PS3 home menu, **Overview** shows **XMB**. When Discord accepts the update, its connection card reads **Activity confirmed**.
 6. Start a game. The next successful poll updates the title and, when available, its cover image.
@@ -47,20 +48,32 @@ Choose **Edit configuration** in the dashboard or the tray icon's right-click me
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `Ip` | Required | PS3 IP address, without a scheme, port or path. |
+| `Ip` | Auto-detected | Current PS3 address. A manually entered valid address is always tried first. |
+| `AutoDetectIp` | `true` | Find webMAN and update `Ip` if the address is missing, invalid or stops working. Set to `false` for manual configuration only. |
 | `ClientId` | `1528636206638694400` | Discord application ID as a positive JSON integer. Omit this property to use the built-in application. |
 | `UpdateIntervalSeconds` | `3` | Polling interval in seconds. Values below 3 are raised to 3. |
-| `ReconnectIntervalSeconds` | `10` | Retry delay in seconds. Values below 10 are raised to 10. Extended PS3 outages use progressively longer delays. |
+| `ReconnectIntervalSeconds` | `10` | Wait after an unsuccessful check in seconds. Values below 10 are raised to 10. |
 | `ShowTemperature` | `false` | Include available CPU and RSX readings in the status window and Discord activity. |
 | `hidetotray` | `true` | Set to `true` to run in the notification area or `false` to show the dashboard. Older files can use `MinimizeToTray`. If both keys exist, `hidetotray` takes precedence. |
 | `StartWithWindows` | `false` | Start the application at sign-in for the current Windows user. |
 
 The application also accepts larger polling intervals, within the limit supported by .NET timers. Configuration files have a 64 KiB size limit.
 
+## Automatic IP discovery
+
+With `AutoDetectIp` enabled, discovery starts when a valid JSON configuration has no usable IP or after two consecutive checks fail to identify PS3 activity. Normal checks continue during the search. If the configured console responds again, the search stops.
+
+- The app looks for the webMAN status page on one directly connected private IPv4 network with a gateway, using Ethernet or Wi-Fi. It limits the search to the local /24 or a smaller subnet and skips the PC, gateway and configured address. IPv6 addresses can be set manually.
+- It requests only `/cpursx.ps3` over HTTP, without redirects or proxies. A search uses up to six simultaneous requests and a 75-second time limit. Searches start at most once every five minutes within a session.
+- Only a single recognizable webMAN response can replace `Ip`. If the search is ambiguous or times out, the existing file stays intact. The app preserves other JSON settings and checks for manual changes before replacing the file.
+- Use **Copy diagnostics** in the tray menu to check progress. On a shared network, with multiple consoles, or if you want to prevent local discovery requests, set `AutoDetectIp` to `false` and enter the console IP yourself.
+
+A router can assign a different address when the PS3 reconnects. A DHCP reservation for the console can keep its address stable.
+
 ## Dashboard and notification area
 
 - **Overview** shows the latest console activity and the status of each connection. With `ShowTemperature` enabled, available CPU and RSX readings appear under the activity title.
-- **Diagnostics** shows the monitor's latest report, including webMAN and Discord errors. **Copy report** copies that text to the clipboard.
+- **Diagnostics** shows the monitor's latest report, including webMAN and Discord errors. **Copy report** and the tray menu's **Copy diagnostics** copy that text to the clipboard. The report can include your local IP and game title.
 - In tray mode, the monitor runs in the background, including during setup and connection errors. To open the dashboard, set `hidetotray` to `false`, save and select **Reload configuration**.
 - **Exit** stops the monitor, waits for pending work to finish, releases its resources and closes the application.
 
@@ -89,7 +102,9 @@ The PS3 status changes on the first failed check. The app keeps the last Discord
 
 ### The PS3 shows “❌ Offline”
 
-From the same PC, open `http://<PS3-IP>/cpursx.ps3` in a browser, replacing `<PS3-IP>` with the address in `PS3config.json`. The app requests that webMAN endpoint directly and allows 12 seconds for the response.
+From the same PC, open `http://<PS3-IP>/cpursx.ps3` in a browser, replacing `<PS3-IP>` with the address in `PS3config.json`. The app allows up to 4 seconds to connect and 12 seconds for the complete response. If the IP differs from the one shown on the console, check automatic discovery or use **Edit configuration** and **Reload configuration**.
+
+The [webMAN MOD shortcut list](https://github.com/aldostools/webMAN-MOD/wiki/PAD-shortcuts-or-Combos) describes R2 + Triangle as disabling CFW syscalls. The app reads the [webMAN status page](https://github.com/aldostools/webMAN-MOD/blob/master/include/cpursx.h#L345-L407) and can identify the game as long as that page still serves its details. The app does not change syscall settings.
 
 - If the browser also times out, check the IP address, local network and webMAN web server.
 - If the browser shows the webMAN page but the app times out, check per-application VPN routing. A WireSock rule containing `Discord` can also match `PS3DiscordRichPresence.exe`. Add only the PS3 IPv4 address to that VPN profile's excluded IPs, using `/32` for one address, then reapply the profile. See [WireSock's excluded IP settings](https://wiresock.net/documentation/wiresock-secure-connect/advanced-parameters.html#disallowedips-optional).
@@ -123,7 +138,7 @@ dotnet restore .\PS3DiscordRichPresence.sln
 dotnet test .\PS3DiscordRichPresence.sln -c Release --no-restore
 ```
 
-The xUnit suite uses temporary configuration files, simulated HTTP responses, NSubstitute, local named pipes and the desktop UI. It checks offline and mixed connection states, invalid webMAN readings, repeated tray menu openings, dashboard recovery, reloading and shutdown. The release workflow runs the suite before publishing a self-contained, single-file `win-x64` executable. End users do not need to install the .NET runtime separately.
+The xUnit suite uses temporary configuration files, simulated HTTP responses, NSubstitute, local named pipes and the desktop UI. It checks automatic IP recovery, multiple-console conflicts, offline and mixed connection states, invalid webMAN readings, partial Discord messages, repeated tray menu openings, dashboard recovery, reloading and shutdown. The release workflow runs the suite before publishing a self-contained, single-file `win-x64` executable. End users do not need to install the .NET runtime separately.
 
 ## Contributing
 

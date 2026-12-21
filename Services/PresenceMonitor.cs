@@ -15,12 +15,14 @@ internal sealed record PollResult(bool DiscordOnline, WebManReading Reading, str
 {
     internal const string OfflineLabel = "❌ Offline";
 
+    internal bool CheckingDiscord { get; init; }
+    private string DiscordStatus => CheckingDiscord ? "Checking" : DiscordOnline ? "✅ Online" : OfflineLabel;
     public bool Ps3Online => Reading.Game is not null;
     private string ConsoleStatus => Ps3Online ? "✅ Online" :
         Reading.Responded ? "Responded, no webMAN status" : OfflineLabel;
 
     public string DisplayText =>
-        $"Discord: {(DiscordOnline ? "✅ Online" : OfflineLabel)}\n" +
+        $"Discord: {DiscordStatus}\n" +
         $"PS3: {ConsoleStatus}" +
         (Temperatures is null ? string.Empty : $"\n{Temperatures}");
 
@@ -55,11 +57,26 @@ internal sealed class PresenceMonitor(
     private sealed record Activity(string? Name, string? Id, string Image, string? Temperatures, DateTime? Start);
     private Activity? _lastConfirmed;
 
-    internal async Task<PollResult> PollAsync(CancellationToken token)
+    private (string? Name, string? Id, bool Responded)? _lastReading;
+
+    internal async Task<PollResult> PollAsync(CancellationToken token, Action<PollResult>? onReading = null)
     {
         var reading = await readStatus(token);
         token.ThrowIfCancellationRequested();
         var game = reading.Game;
+        var checkedAt = clock.GetUtcNow();
+        var identity = (game?.Name, game?.TitleId, reading.Responded);
+        if (_lastReading != identity)
+        {
+            // A slow handshake or cover lookup must not hide a newly detected game.
+            _lastReading = identity;
+            onReading?.Invoke(new PollResult(false, reading, null, "Waiting for Discord.")
+            {
+                CheckingDiscord = true
+            });
+            token.ThrowIfCancellationRequested();
+        }
+
         var connected = discord.IsPipeConnected;
         if (!connected)
         {
@@ -94,7 +111,7 @@ internal sealed class PresenceMonitor(
         if (_startedAt is null || !string.Equals(_gameKey, key, StringComparison.Ordinal))
         {
             _gameKey = key;
-            _startedAt = clock.GetUtcNow().UtcDateTime;
+            _startedAt = checkedAt.UtcDateTime;
         }
 
         var temperatures = config.ShowTemperature

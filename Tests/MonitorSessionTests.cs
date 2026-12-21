@@ -107,7 +107,7 @@ public sealed class MonitorSessionTests
         var game = new GameInfo { Name = "PlayStation 3", IsOnXmb = true };
         var reading = new WebManReading(game, true, null);
         var run = MonitorSession.RunPollingAsync(new Config(), _ => throw new UnauthorizedAccessException("Run"),
-            _ =>
+            (_, _) =>
             {
                 calls++;
                 return Task.FromResult(new PollResult(true, reading, null, "Discord confirmed the current activity."));
@@ -125,12 +125,12 @@ public sealed class MonitorSessionTests
     }
 
     [Fact]
-    public async Task SustainedOutageBacksOffAndRecoveryRestoresConfiguredCadence()
+    public async Task SustainedOutageKeepsReconnectIntervalAndRecoveryRestoresNormalCadence()
     {
         using var stop = new CancellationTokenSource(Guard);
         var delays = new List<double>();
         var run = MonitorSession.RunPollingAsync(new Config(), _ => { },
-            _ =>
+            (_, _) =>
             {
                 var connected = delays.Count == 8;
                 var reading = connected
@@ -146,7 +146,7 @@ public sealed class MonitorSessionTests
                 return Task.CompletedTask;
             });
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Guard));
-        Assert.Equal(new double[] { 10, 10, 10, 10, 10, 20, 40, 60, 3, 10 }, delays);
+        Assert.Equal(new double[] { 10, 10, 10, 10, 10, 10, 10, 10, 3, 10 }, delays);
     }
 
     [Fact]
@@ -156,7 +156,7 @@ public sealed class MonitorSessionTests
         var delays = new List<double>();
         var reading = new WebManReading(new GameInfo { Name = "PlayStation 3", IsOnXmb = true }, true, null);
         var run = MonitorSession.RunPollingAsync(new Config(), _ => { },
-            _ => Task.FromResult(new PollResult(false, reading, null, "Discord is offline.")),
+            (_, _) => Task.FromResult(new PollResult(false, reading, null, "Discord is offline.")),
             _ => { }, stop.Token,
             (delay, _) =>
             {
