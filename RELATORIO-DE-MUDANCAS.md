@@ -1,0 +1,53 @@
+# Relatório de mudanças
+## PS3 Discord Rich Presence · 18 de novembro de 2026
+
+A principal mudança foi dar a cada ciclo de atualização um resultado único. O aplicativo consulta o PS3, calcula a atividade, espera a confirmação do Discord e entrega o status à interface. Quando uma dessas etapas falha, ele sabe qual resultado ainda precisa confirmar e quais recursos pode liberar.
+
+A comparação com o commit `cf07c7049e192e43fa24ea24cffafde99e70766b` identificou **13 arquivos alterados e 10 novos**. A solução corrigida acompanha este relatório. Os 29 achados, os passos que levam a cada falha e os testes correspondentes estão na [auditoria técnica](AUDITORIA.md).
+
+### O que muda ao usar o aplicativo
+
+| Situação | Comportamento da versão corrigida | Motivo |
+|---|---|---|
+| Primeiro uso ou JSON em edição | Uma janela informa o caminho da configuração e o motivo da espera. Salvar uma configuração válida permite continuar na mesma execução. A janela oferece Sair. | O laço antigo bloqueava a thread que deveria exibir a interface. |
+| PS3 fica temporariamente indisponível | A bandeja indica que o webMAN está indisponível. As quatro primeiras falhas consecutivas preservam a atividade anterior. Na quinta, o aplicativo pede a limpeza e tenta novamente se o Discord não confirmar. | Uma falha HTTP isolada podia encerrar o monitoramento ou fazer o aplicativo acreditar que já havia limpado a presença. |
+| Discord reinicia com o PS3 ligado | A sondagem do console continua. Quando o Discord responde READY, a atividade atual é publicada novamente, inclusive se o jogo continuou o mesmo. | A conexão ao processo e a aceitação da atividade são confirmações diferentes. |
+| A capa demora ou está indisponível | A procura pelas regiões tem um prazo compartilhado de 3 s. O aplicativo usa a chave do título como alternativa e volta a procurar depois da validade do cache. | A consulta de uma imagem opcional atrasava a detecção do jogo e o encerramento. |
+| Duas pessoas ou processos editam/inicializam a configuração | A criação do modelo publica um único arquivo completo. Se o arquivo já existir, a instância que chegou depois lê o conteúdo existente. | Uma segunda inicialização podia sobrescrever o IP recém-editado. |
+| O usuário escolhe Sair | A janela ou a bandeja inicia o mesmo encerramento. O aplicativo cancela o trabalho, aguarda sua conclusão e libera o ícone e as conexões. | Cancelar o token, por si só, deixava consultas em andamento durante o descarte da interface. |
+
+### Alterações por componente
+
+**1. Interface WPF e bandeja.** O dispatcher passou a ser o único responsável pela janela, pelo menu, pelo tooltip e pelo ícone. Um timer de 250 ms lê o último resultado publicado em memória. Ele só redesenha a interface quando esse resultado muda. A janela exibe instruções de configuração, o estado do monitor quando a bandeja está desabilitada e erros que exigem atenção. A mudança elimina a segunda sondagem do PS3 e impede uma resposta HTTP tardia de acessar controles descartados. [App.xaml.cs](PS3-Discord-Rich-Presence/App.xaml.cs) · [MainWindow.xaml](PS3-Discord-Rich-Presence/MainWindow.xaml) · [MainWindow.xaml.cs](PS3-Discord-Rich-Presence/MainWindow.xaml.cs)
+
+**2. Ciclo de vida do monitor.** O novo `MonitorSession` mantém a referência à tarefa de fundo e ao seu token. Vários pedidos de saída aguardam a mesma conclusão. Recursos são liberados ao sair dos respectivos escopos. Falhas inesperadas geram uma mensagem na interface. Se apenas a preferência de inicialização com o Windows falhar, a primeira consulta ao PS3 ainda ocorre. O intervalo de novas tentativas aumenta em quedas prolongadas e volta ao normal na recuperação. [Services/MonitorSession.cs](PS3-Discord-Rich-Presence/Services/MonitorSession.cs)
+
+**3. Estado do jogo e entrega da presença.** O novo `PresenceMonitor` reúne a amostra do console, a disponibilidade do Discord, os sensores, o início do jogo e a confirmação da última atividade. A identidade usa TitleId quando disponível, portanto dois jogos com o mesmo nome ganham cronômetros distintos. Um comando idêntico já confirmado pode ser suprimido. Uma troca de conexão invalida essa confirmação. A mesma leitura de temperaturas abastece o Discord e a bandeja, com rótulos e unidades aplicados uma única vez. [Services/PresenceMonitor.cs](PS3-Discord-Rich-Presence/Services/PresenceMonitor.cs)
+
+**4. Configuração no disco.** A criação escreve um temporário no diretório do executável e só publica o arquivo depois de concluí-lo. Cada leitura aceita uma única cópia consistente, valida IP e ClientId, respeita o cancelamento e distingue arquivo em edição de erro permanente. O tamanho máximo escolhido para esse pequeno documento é 64 KiB. O modelo passou a definir os valores padrão, inclusive ClientId e uso da bandeja. Assim, o JSON mínimo do README funciona mesmo quando só informa o IP. Os intervalos mantêm os mínimos de 3 e 10 segundos e respeitam o limite do timer do .NET. [Services/ConfigService.cs](PS3-Discord-Rich-Presence/Services/ConfigService.cs) · [Models/Config.cs](PS3-Discord-Rich-Presence/Models/Config.cs)
+
+**5. Inicialização com o Windows.** O serviço consulta primeiro a chave Run. Solicita acesso de escrita apenas se houver um valor a criar, corrigir ou remover. Ao executar uma DLL via `dotnet.exe`, o comando registrado inclui o host e o caminho absoluto da DLL, ambos entre aspas. Na versão publicada em arquivo único, o comando aponta diretamente para o executável. Isso permite iniciar novamente o mesmo aplicativo no próximo logon e reduz a dependência de permissões do Registro. [Services/StartupService.cs](PS3-Discord-Rich-Presence/Services/StartupService.cs)
+
+**6. Leitura do PS3.** O ciclo principal consulta diretamente a página de status do webMAN com timeout de 5 s. Um GET bem-sucedido à raiz deixou de ser pré-requisito para o polling. Endereços IPv6 são montados por `UriBuilder`. O cliente descarta cada resposta, limita a página a 512 KiB, considera o charset anunciado e o BOM, e propaga cancelamento. Uma falha de transporte ou uma página inutilizável produz um ciclo sem amostra, que pode se recuperar na próxima consulta. [Services/WebManService.cs](PS3-Discord-Rich-Presence/Services/WebManService.cs)
+
+**7. Interpretação de HTML.** O parser passou a distinguir marcadores de XMB, jogo e multiMAN. Ele dá preferência ao link de metadados do título, aceita um formato anterior quando há evidência de webMAN e evita usar um separador ou botão da página como nome. O texto decodifica entidades como `&amp;`. O leitor de sensores aceita quebras de linha e preserva °C ou °F. Isso evita publicar uma página de manutenção como jogo ou mostrar temperaturas em unidade incorreta. [Services/HtmlParserService.cs](PS3-Discord-Rich-Presence/Services/HtmlParserService.cs)
+
+**8. Capas do GameTDB.** A busca valida o identificador e só reutiliza o último resultado se ele pertencer ao título pedido e ainda estiver válido. Uma capa localizada vale por uma hora. A alternativa local vale por um minuto, para permitir nova tentativa depois de falhas temporárias. Respostas 204, corpos declarados vazios ou tipos como HTML deixam de ser aceitos como imagem. As respostas são descartadas inclusive ao trocar de região. [Services/GameImageService.cs](PS3-Discord-Rich-Presence/Services/GameImageService.cs)
+
+**9. Protocolo local do Discord.** A conexão só fica disponível depois do handshake READY. Um leitor acompanha a sessão, responde a PING, correlaciona comandos pelo nonce e reporta rejeições. O envio de uma atividade e sua confirmação formam uma operação serializada. Prazo e cancelamento abrangem a leitura e a escrita. Quadros IPC têm limite local de 64 KiB, o texto da atividade respeita o orçamento de 128 bytes UTF-8 e o cronômetro usa segundos Unix. Esses controles tratam respostas parciais, desconexões, concorrência e repetição de comandos sem declarar sucesso antes da confirmação. [Services/DiscordService.cs](PS3-Discord-Rich-Presence/Services/DiscordService.cs)
+
+**10. Solução e publicação.** A solução inclui um projeto de testes próprio. O projeto WPF exclui essa pasta da compilação do executável. Foi removida a referência a SQLite porque nenhum serviço usa banco de dados e a restauração estava trazendo uma dependência nativa com aviso NU1903. O workflow agora exige que os testes passem antes de publicar a release. [PS3DiscordRichPresence.csproj](PS3-Discord-Rich-Presence/PS3DiscordRichPresence.csproj) · [PS3DiscordRichPresence.sln](PS3-Discord-Rich-Presence/PS3DiscordRichPresence.sln) · [Tests/PS3DiscordRichPresence.Tests.csproj](PS3-Discord-Rich-Presence/Tests/PS3DiscordRichPresence.Tests.csproj) · [.github/workflows/release.yml](PS3-Discord-Rich-Presence/.github/workflows/release.yml)
+
+### Testes acrescentados e sua finalidade
+
+| Novo arquivo | O que verifica |
+|---|---|
+| [Tests/ConfigTests.cs](PS3-Discord-Rich-Presence/Tests/ConfigTests.cs) | Disputa de criação, correção do JSON enquanto o app aguarda, limites, arquivo bloqueado, codificação e cancelamento. |
+| [Tests/StartupTests.cs](PS3-Discord-Rich-Presence/Tests/StartupTests.cs) | Comandos de logon, aspas, ausência de caminho e erros de escrita por meio de um Registro simulado. |
+| [Tests/NetworkTests.cs](PS3-Discord-Rich-Presence/Tests/NetworkTests.cs) | HTTP, identificação do estado, temperaturas, codificação, capas, prazos, descarte e resultados de consultas simultâneas. |
+| [Tests/DiscordServiceTests.cs](PS3-Discord-Rich-Presence/Tests/DiscordServiceTests.cs) | Handshake, PING, nonce, escrita interrompida, quadros incompletos, 64 chamadas concorrentes e cancelamento em pipe do Windows. |
+| [Tests/PresenceMonitorTests.cs](PS3-Discord-Rich-Presence/Tests/PresenceMonitorTests.cs) | Comportamento do ciclo diante de indisponibilidade, troca de jogo, reconexão, confirmação de limpeza e atualização das temperaturas. |
+| [Tests/MonitorSessionTests.cs](PS3-Discord-Rich-Presence/Tests/MonitorSessionTests.cs) | Encerramento concorrente, propagação de erro visível, continuidade após falha no Registro, intervalos de recuperação e dependências do executável. |
+| [Tests/DesktopLifetimeTests.cs](PS3-Discord-Rich-Presence/Tests/DesktopLifetimeTests.cs) | Ciclo de vida real da interface em uma thread STA, desde a primeira janela até a liberação do HICON. |
+
+**Validação.** Os 92 testes passaram em cinco execuções consecutivas em Release. A publicação win-x64 autocontida em arquivo único compilou. O PS3 físico respondeu em XMB, e o serviço corrigido leu CPU a 40 °C e RSX a 36 °C. A visualização no perfil do Discord continua sem confirmação ao vivo porque o cliente local não respondeu READY nesta sessão.
