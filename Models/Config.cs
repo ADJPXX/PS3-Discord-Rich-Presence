@@ -24,4 +24,7 @@ public class Config
         set => HideToTray = value;
     }
     public bool StartWithWindows { get; set; }
+
+    [JsonConverter(typeof(SteamConfigConverter))]
+    public SteamConfig Steam { get; set; } = new();
 }

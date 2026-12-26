@@ -153,7 +153,7 @@ public static class ConfigService
         };
     }
 
-    private static async Task<string> ReadSnapshotAsync(string path, CancellationToken token)
+    internal static async Task<string> ReadSnapshotAsync(string path, CancellationToken token)
     {
         await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 4096, useAsync: true);

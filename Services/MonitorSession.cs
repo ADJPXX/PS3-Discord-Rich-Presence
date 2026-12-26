@@ -13,7 +13,8 @@ internal sealed record MonitorView(bool UseTray, string Message, string? Warning
     internal PollResult? Sample { get; init; }
     internal string? ConsoleAddress { get; init; }
     internal DateTimeOffset? CheckedAt { get; init; }
-    internal string Report => string.Join("\n\n", new[] { Message, Details, Warning }
+    internal string? SteamDetail { get; init; }
+    internal string Report => string.Join("\n\n", new[] { Message, Details, SteamDetail, Warning }
         .Where(text => !string.IsNullOrWhiteSpace(text)));
 }
 
@@ -90,10 +91,12 @@ internal sealed class MonitorSession : IAsyncDisposable
         // The built-in Discord application registers "xmb". Custom applications may have per-title assets.
         using var images = new GameImageService(fallbackAsset: config.ClientId == Config.DefaultClientId ? "xmb" : null);
         await using var discord = new DiscordService(config.ClientId);
+        await using var steam = config.Steam.Enabled ? new SteamPresence(config.Steam) : null;
         var monitor = new PresenceMonitor(config, discord,
             ct => webMan.ReadWithDiscoveryAsync(config, discovery, ConfigService.JsonPath, ct),
-            images.GetImageAsync, TimeProvider.System);
-        await RunPollingAsync(config, new StartupService().ApplyStartupSetting, monitor.PollAsync, publish, token);
+            images.GetImageAsync, TimeProvider.System, steam is null ? null : steam.Report);
+        await RunPollingAsync(config, new StartupService().ApplyStartupSetting, monitor.PollAsync,
+            view => publish(steam is null ? view : view with { SteamDetail = steam.Status }), token);
     }
 
     internal static async Task RunPollingAsync(Config config, Action<Config> applyStartup,

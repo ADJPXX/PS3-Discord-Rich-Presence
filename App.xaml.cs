@@ -35,7 +35,7 @@ public partial class App
         _createDashboard = createDashboard ?? (() => new MainWindow());
     }
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         // PresentationNative can first request its C++ runtime during process exit.
@@ -46,6 +46,12 @@ public partial class App
             System.Diagnostics.Trace.TraceWarning("The WPF C++ runtime could not be preloaded.");
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         System.Windows.Forms.Integration.WindowsFormsHost.EnableWindowsFormsInterop();
+        if (e.Args is ["--steam-login" or "--steam-logout"])
+        {
+            Shutdown(await SteamCommands.RunAsync(e.Args[0]));
+            return;
+        }
+
         _session = new MonitorSession(_run);
         _timer = new DispatcherTimer(DispatcherPriority.Background)
         {

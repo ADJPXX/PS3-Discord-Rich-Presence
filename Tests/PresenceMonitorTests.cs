@@ -249,6 +249,49 @@ public sealed class PresenceMonitorTests
         Assert.Contains("Discord rejected the local connection.", result.Describe("192.0.2.1"));
     }
 
+    [Fact]
+    public async Task GameObserverReceivesOnlyChangesBeforeDiscordAndFirstTimeoutDoesNotClearDiscord()
+    {
+        var observations = new List<GameInfo?>();
+        var monitor = new PresenceMonitor(new Config(), _discord, _readStatus, _getImage, _clock, observations.Add);
+        var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
+        SetStatus(game);
+        var cover = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _getImage(game.TitleId, Token).Returns(cover.Task);
+        var first = monitor.PollAsync(Token);
+        Assert.False(first.IsCompleted);
+        Assert.Same(game, Assert.Single(observations));
+        cover.SetResult("cover");
+        await first;
+        game.CpuTemperature = "CPU 50°C";
+        await monitor.PollAsync(Token);
+        SetStatus(null, false, "Timed out contacting webMAN.");
+        await monitor.PollAsync(Token);
+        await monitor.PollAsync(Token);
+        Assert.Equal(new GameInfo?[] { game, null }, observations);
+        await _discord.DidNotReceive().ClearActivityAsync(Token);
+    }
+
+    [Fact]
+    public async Task SteamFailureDoesNotHoldUpOrInvalidateDiscord()
+    {
+        var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var steam = new SteamPresence(new SteamConfig { Enabled = true },
+            () => throw new InvalidOperationException("private detail"), (_, token) =>
+            {
+                retry.TrySetResult();
+                return Task.Delay(Timeout.Infinite, token);
+            });
+        var monitor = new PresenceMonitor(new Config(), _discord, _readStatus, _getImage, _clock, steam.Report);
+        SetStatus(new GameInfo { Name = "Journey", TitleId = "BCUS98316" });
+        Assert.True((await monitor.PollAsync(Token)).DiscordOnline);
+        await retry.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.DoesNotContain("private detail", steam.Status);
+        SetStatus(new GameInfo { Name = "Flower", TitleId = "NPUA80083" });
+        Assert.True((await monitor.PollAsync(Token)).DiscordOnline);
+        await _discord.Received(2).UpdateAsync(Arg.Any<GameInfo>(), null, "cover", Arg.Any<DateTime?>(), Token);
+    }
+
     private void SetStatus(GameInfo? game, bool responded = true, string? detail = null)
     {
         var reading = new WebManReading(game, responded, detail);

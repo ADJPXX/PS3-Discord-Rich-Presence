@@ -1,0 +1,30 @@
+<Window x:Class="PS3DiscordRichPresence.SteamLoginWindow" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PS3 Discord Rich Presence" Width="408" Height="548" MinWidth="320" MinHeight="260"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="14"
+        Background="#10141E" Foreground="#F3F6FD" UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display">
+    <Window.Resources>
+        <ResourceDictionary Source="Resources/DashboardTheme.xaml"/>
+    </Window.Resources>
+    <DockPanel Margin="24">
+        <TextBlock DockPanel.Dock="Top" Text="Sign in to Steam" FontWeight="SemiBold" FontSize="26"/>
+        <Button x:Name="CloseButton" DockPanel.Dock="Bottom" Content="Cancel" IsCancel="True"
+                HorizontalAlignment="Right" MinWidth="88"/>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,12">
+            <StackPanel VerticalAlignment="Center">
+                <Border x:Name="CodeFrame" Background="White" Padding="4" CornerRadius="12"
+                        Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,0,0,16">
+                    <Image x:Name="Code" Width="240" Height="240" RenderOptions.BitmapScalingMode="NearestNeighbor"
+                           AutomationProperties.Name="Steam Guard sign-in QR code"/>
+                </Border>
+                <TextBlock x:Name="Status" Text="Connecting to Steam…" TextAlignment="Center"
+                           AutomationProperties.LiveSetting="Polite"/>
+                <TextBlock x:Name="Reminder" Style="{StaticResource Caption}" TextAlignment="Center"
+                           Margin="0,10,0,0" Visibility="Collapsed"
+                           Text="Keep this code private. Only approve a sign-in you requested on this PC."/>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>
