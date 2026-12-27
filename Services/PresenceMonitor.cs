@@ -46,9 +46,8 @@ internal sealed class PresenceMonitor(
     Config config,
     IDiscordPresence discord,
     Func<CancellationToken, Task<WebManReading>> readStatus,
-    Func<string?, CancellationToken, Task<string>> getImage,
-    TimeProvider clock,
-    Action<GameInfo?>? onGameChanged = null)
+    Func<GameInfo, CancellationToken, Task<string>> getImage,
+    TimeProvider clock)
 {
     private const int OfflineThreshold = 5;
     private int _consecutiveFailures;
@@ -71,7 +70,6 @@ internal sealed class PresenceMonitor(
         {
             // A slow handshake or cover lookup must not hide a newly detected game.
             _lastReading = identity;
-            onGameChanged?.Invoke(game);
             onReading?.Invoke(new PollResult(false, reading, null, "Waiting for Discord.")
             {
                 CheckingDiscord = true
@@ -124,7 +122,7 @@ internal sealed class PresenceMonitor(
             temperatures = null;
         if (connected)
         {
-            var image = await getImage(game.TitleId, token);
+            var image = await getImage(game, token);
             token.ThrowIfCancellationRequested();
             var activity = new Activity(game.Name, game.TitleId, image, temperatures, _startedAt);
             if (activity != _lastConfirmed)

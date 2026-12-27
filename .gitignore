@@ -261,6 +261,7 @@ Generated_Code/
 _UpgradeReport_Files/
 Backup*/
 *.json
+!/PS3config.example.json
 UpgradeLog*.XML
 UpgradeLog*.htm
 ServiceFabricBackup/

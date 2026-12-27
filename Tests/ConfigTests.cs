@@ -18,6 +18,25 @@ public sealed class ConfigTests : IDisposable
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
     [Fact]
+    public async Task UnrecognizedNestedOptionsDoNotChangeKnownSettingsOrRewriteTheFile()
+    {
+        const string json = """
+            {"Ip":"127.0.0.1","ClientId":123456789,"hidetotray":false,
+             "OldPlugin":{"Enabled":true,"Options":["one",2,null]},"UpdateIntervalSeconds":8}
+            """;
+        await File.WriteAllTextAsync(ConfigPath, json);
+        using var stop = new CancellationTokenSource(Limit);
+
+        var config = await ConfigService.ReadJsonAsync(ConfigPath, Poll, stop.Token);
+
+        Assert.Equal("127.0.0.1", config.Ps3Ip);
+        Assert.Equal(123456789L, config.ClientId);
+        Assert.False(config.HideToTray);
+        Assert.Equal(8, config.UpdateIntervalSeconds);
+        Assert.Equal(json, await File.ReadAllTextAsync(ConfigPath));
+    }
+
+    [Fact]
     public async Task MinimalReadmeConfigKeepsClientAndTrayDefaults()
     {
         await File.WriteAllTextAsync(ConfigPath, Valid);

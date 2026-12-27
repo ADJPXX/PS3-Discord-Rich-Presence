@@ -6,7 +6,7 @@ Display the activity of a physical PlayStation 3 on Discord. The Windows applica
 
 - Detects the XMB, multiMAN and the running game when webMAN provides that information. Switching from the XMB to multiMAN starts a new activity timer.
 - Publishes the current game title to Discord Rich Presence.
-- Looks up game cover art by title ID and uses the registered `xmb` image as a fallback with the built-in Discord application.
+- Looks up game covers by PS3 title ID and automatically checks equivalent editions when the original cover is missing.
 - Reads CPU and RSX temperatures for the status window and activity when enabled.
 - Reconnects at the configured interval and can find webMAN again if the router changes the PS3's IPv4 address.
 - Shows newly detected games while Discord is still connecting or checking the cover.
@@ -127,7 +127,11 @@ The app detected a game, but webMAN did not provide a recognized game title in t
 
 ### Cover art is missing
 
-The app looks up cover art on GameTDB by the title ID. Temporary lookup failures and missing regional covers use the registered fallback image when one is configured.
+The app checks the original PS3 title ID across GameTDB's cover regions first. If no image is available, it downloads the [English PS3 title list](https://www.gametdb.com/ps3tdb.txt?LANG=EN) on demand and caches it in memory for up to a day. It compares full titles locally, ignoring case, spacing, trademark signs and some punctuation. If the ID is missing from the list, it uses the webMAN name for this comparison. Numbers, subtitles and edition labels such as **Demo** and **Compact** must still match.
+
+The search tries up to four matching IDs, favoring disc releases and different regions. Only the Discord image URL can change. The original ID, title and elapsed time stay the same. A slow search continues in the background for up to 25 seconds total. A later poll picks up the cover. No configuration changes are needed.
+
+GameTDB may use different names for regional releases or list unrelated games under the same title. When the search fails, the built-in Discord application uses the `xmb` icon. Custom applications fall back to the original ID in lowercase.
 
 ## Build and tests
 

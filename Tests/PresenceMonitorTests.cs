@@ -1,3 +1,4 @@
+using System.Net.Http;
 using NSubstitute;
 using PS3DiscordRichPresence.Models;
 using PS3DiscordRichPresence.Services;
@@ -9,8 +10,8 @@ public sealed class PresenceMonitorTests
     private readonly IDiscordPresence _discord = Substitute.For<IDiscordPresence>();
     private readonly Func<CancellationToken, Task<WebManReading>> _readStatus =
         Substitute.For<Func<CancellationToken, Task<WebManReading>>>();
-    private readonly Func<string?, CancellationToken, Task<string>> _getImage =
-        Substitute.For<Func<string?, CancellationToken, Task<string>>>();
+    private readonly Func<GameInfo, CancellationToken, Task<string>> _getImage =
+        Substitute.For<Func<GameInfo, CancellationToken, Task<string>>>();
     private readonly ManualClock _clock = new();
     private readonly PresenceMonitor _monitor;
     private static readonly CancellationToken Token = CancellationToken.None;
@@ -21,7 +22,7 @@ public sealed class PresenceMonitorTests
         _discord.UpdateAsync(Arg.Any<GameInfo>(), Arg.Any<string?>(), Arg.Any<string>(), Arg.Any<DateTime?>(), Token)
             .Returns(true);
         _discord.ClearActivityAsync(Token).Returns(true);
-        _getImage(Arg.Any<string?>(), Token).Returns("cover");
+        _getImage(Arg.Any<GameInfo>(), Token).Returns("cover");
         _monitor = new PresenceMonitor(new Config { ShowTemperature = true }, _discord, _readStatus, _getImage, _clock);
     }
 
@@ -32,7 +33,7 @@ public sealed class PresenceMonitorTests
         var first = await _monitor.PollAsync(Token);
         Assert.False(first.Ps3Online);
         Assert.Equal("Discord: ✅ Online\nPS3: ❌ Offline", first.DisplayText);
-        await _getImage.DidNotReceiveWithAnyArgs().Invoke(default, default);
+        await _getImage.DidNotReceiveWithAnyArgs().Invoke(null!, default);
         await _discord.DidNotReceiveWithAnyArgs().UpdateAsync(null!, null, "", null, default);
 
         var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
@@ -107,7 +108,7 @@ public sealed class PresenceMonitorTests
         Assert.True(result.Ps3Online);
         Assert.False(result.DiscordOnline);
         Assert.Equal("Discord: ❌ Offline\nPS3: ✅ Online", result.DisplayText);
-        await _getImage.DidNotReceiveWithAnyArgs().Invoke(default, default);
+        await _getImage.DidNotReceiveWithAnyArgs().Invoke(null!, default);
     }
 
     [Fact]
@@ -147,7 +148,7 @@ public sealed class PresenceMonitorTests
         var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
         SetStatus(game);
         await _monitor.PollAsync(Token);
-        _getImage(game.TitleId, Token).Returns(_ =>
+        _getImage(game, Token).Returns(_ =>
         {
             _discord.IsPipeConnected.Returns(false);
             return Task.FromResult("cover");
@@ -253,43 +254,72 @@ public sealed class PresenceMonitorTests
     public async Task GameObserverReceivesOnlyChangesBeforeDiscordAndFirstTimeoutDoesNotClearDiscord()
     {
         var observations = new List<GameInfo?>();
-        var monitor = new PresenceMonitor(new Config(), _discord, _readStatus, _getImage, _clock, observations.Add);
+        void Observe(PollResult result) => observations.Add(result.Reading.Game);
         var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
         SetStatus(game);
         var cover = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _getImage(game.TitleId, Token).Returns(cover.Task);
-        var first = monitor.PollAsync(Token);
+        _getImage(game, Token).Returns(cover.Task);
+        var first = _monitor.PollAsync(Token, Observe);
         Assert.False(first.IsCompleted);
         Assert.Same(game, Assert.Single(observations));
         cover.SetResult("cover");
         await first;
         game.CpuTemperature = "CPU 50°C";
-        await monitor.PollAsync(Token);
+        await _monitor.PollAsync(Token, Observe);
         SetStatus(null, false, "Timed out contacting webMAN.");
-        await monitor.PollAsync(Token);
-        await monitor.PollAsync(Token);
+        await _monitor.PollAsync(Token, Observe);
+        await _monitor.PollAsync(Token, Observe);
         Assert.Equal(new GameInfo?[] { game, null }, observations);
         await _discord.DidNotReceive().ClearActivityAsync(Token);
     }
 
     [Fact]
-    public async Task SteamFailureDoesNotHoldUpOrInvalidateDiscord()
+    public async Task SimulatedWebManUpdatesDiscordThroughGameChangesXmbAndTimeout()
     {
-        var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var steam = new SteamPresence(new SteamConfig { Enabled = true },
-            () => throw new InvalidOperationException("private detail"), (_, token) =>
-            {
-                retry.TrySetResult();
-                return Task.Delay(Timeout.Infinite, token);
-            });
-        var monitor = new PresenceMonitor(new Config(), _discord, _readStatus, _getImage, _clock, steam.Report);
-        SetStatus(new GameInfo { Name = "Journey", TitleId = "BCUS98316" });
-        Assert.True((await monitor.PollAsync(Token)).DiscordOnline);
-        await retry.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.DoesNotContain("private detail", steam.Status);
-        SetStatus(new GameInfo { Name = "Flower", TitleId = "NPUA80083" });
-        Assert.True((await monitor.PollAsync(Token)).DiscordOnline);
-        await _discord.Received(2).UpdateAsync(Arg.Any<GameInfo>(), null, "cover", Arg.Any<DateTime?>(), Token);
+        var settings = new Config { Ps3Ip = "127.0.0.1" };
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var ct = guard.Token;
+        var transport = new FakeHttp();
+        using var status = new WebManService(settings, transport, TimeSpan.FromMilliseconds(250));
+        var discord = Substitute.For<IDiscordPresence>();
+        discord.IsPipeConnected.Returns(true);
+        discord.UpdateAsync(Arg.Any<GameInfo>(), Arg.Any<string?>(), "img", Arg.Any<DateTime?>(), ct).Returns(true);
+        discord.ClearActivityAsync(ct).Returns(true);
+        var monitor = new PresenceMonitor(settings, discord, status.ReadStatusAsync,
+            (_, _) => Task.FromResult("img"), TimeProvider.System);
+        const string xmb = "<a href='/cpursx.ps3?up'>CPU: 55°C RSX: 51°C</a>";
+        const string first = "<a href='/tpl/BCUS98316-ver.xml'>BCUS98316</a> Journey";
+        const string second = "<a href='/tpl/NPUA80083-ver.xml'>NPUA80083</a> Flower";
+        foreach (var (page, expected) in new (string?, string?)[]
+        {
+            (first, "Journey"), (second, "Flower"), (xmb, "PlayStation 3"), (first, "Journey"), (null, null)
+        })
+        {
+            transport.Html = page;
+            var result = await monitor.PollAsync(ct);
+            Assert.True(result.DiscordOnline);
+            Assert.Equal(expected, result.Reading.Game?.Name);
+            if (page is null)
+                Assert.Contains("Timed out", result.Reading.Detail);
+            else
+                await monitor.PollAsync(ct);
+        }
+        await discord.DidNotReceive().ClearActivityAsync(ct);
+        await discord.Received(4).UpdateAsync(Arg.Any<GameInfo>(), null, "img", Arg.Any<DateTime?>(), ct);
+        for (var i = 0; i < 4; i++)
+            await monitor.PollAsync(ct);
+        await discord.Received(1).ClearActivityAsync(ct);
+    }
+
+    private sealed class FakeHttp : HttpMessageHandler
+    {
+        public string? Html;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("/cpursx.ps3", request.RequestUri!.AbsolutePath);
+            if (Html == null) await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage { Content = new StringContent(Html!) };
+        }
     }
 
     private void SetStatus(GameInfo? game, bool responded = true, string? detail = null)

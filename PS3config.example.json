@@ -1,0 +1,10 @@
+{
+  "Ip": "YOUR_PS3_IP_HERE",
+  "AutoDetectIp": true,
+  "ClientId": 1528636206638694400,
+  "UpdateIntervalSeconds": 3,
+  "ReconnectIntervalSeconds": 10,
+  "ShowTemperature": false,
+  "hidetotray": true,
+  "StartWithWindows": false
+}
