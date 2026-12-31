@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using PS3DiscordRichPresence.Models;
@@ -44,7 +45,9 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
     public Task<bool> UpdateAsync(GameInfo game, string? state, string image, DateTime? startTime, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(game);
-        var title = LimitText(string.IsNullOrWhiteSpace(game.Name) ? "PlayStation 3" : game.Name);
+        var title = LimitText(game.Name ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(title))
+            title = "PlayStation 3";
         var activity = new Dictionary<string, object?>
         {
             ["name"] = title,
@@ -53,8 +56,9 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
             ["assets"] = new { large_image = image, large_text = title }
         };
 
-        if (!string.IsNullOrWhiteSpace(state))
-            activity["state"] = LimitText(state);
+        var status = LimitText(state ?? string.Empty);
+        if (!string.IsNullOrWhiteSpace(status))
+            activity["state"] = status;
         if (startTime.HasValue)
             activity["timestamps"] = new { start = new DateTimeOffset(startTime.Value).ToUnixTimeSeconds() };
 
@@ -67,14 +71,20 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
     private static string LimitText(string text)
     {
         const int maxBytes = 128;
-        var bytes = 0;
+        if (text.Length <= maxBytes && Encoding.UTF8.GetByteCount(text) <= maxBytes)
+            return text;
+
+        // A visible character can span several runes (flags, skin tones, combining marks).
+        var remaining = maxBytes;
         var chars = 0;
-        foreach (var rune in text.EnumerateRunes())
+        while (chars < text.Length && remaining > 0)
         {
-            bytes += rune.Utf8SequenceLength;
-            if (bytes > maxBytes)
+            var rest = text.AsSpan(chars);
+            var length = StringInfo.GetNextTextElementLength(rest);
+            remaining -= Encoding.UTF8.GetByteCount(rest[..length]);
+            if (remaining < 0)
                 break;
-            chars += rune.Utf16SequenceLength;
+            chars += length;
         }
         return text[..chars];
     }
@@ -96,6 +106,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
             {
                 if (await operation(deadline.Token).ConfigureAwait(false))
                 {
+                    deadline.Token.ThrowIfCancellationRequested();
                     _lastError = null;
                     return true;
                 }
@@ -179,7 +190,9 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
 
     private static async Task<Stream> OpenPipeAsync(int index, CancellationToken token)
     {
-        var pipe = new NamedPipeClientStream(".", $"discord-ipc-{index}", PipeDirection.InOut, PipeOptions.Asynchronous);
+        // The local server can identify this client but never needs to impersonate it.
+        var pipe = new NamedPipeClientStream(".", $"discord-ipc-{index}", PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
         try
         {
             await pipe.ConnectAsync(200, token).ConfigureAwait(false);
@@ -294,7 +307,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
                     if (pending == null || !Matches(root, "nonce", pending.Nonce))
                         continue;
                     var accepted = Matches(root, "cmd", "SET_ACTIVITY") &&
-                        (!root.TryGetProperty("evt", out var evt) || evt.ValueKind == JsonValueKind.Null);
+                        (!TryReadField(root, "evt", out var evt) || evt.ValueKind == JsonValueKind.Null);
                     pending.Reply.TrySetResult(accepted ? null : DescribeError("Discord rejected SET_ACTIVITY.", root));
                 }
             }
@@ -311,11 +324,11 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
         {
             if (root.ValueKind != JsonValueKind.Object)
                 return context;
-            if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+            if (TryReadField(root, "data", out var data) && data.ValueKind == JsonValueKind.Object)
                 root = data;
-            var code = root.TryGetProperty("code", out var value) && value.ValueKind == JsonValueKind.Number &&
+            var code = TryReadField(root, "code", out var value) && value.ValueKind == JsonValueKind.Number &&
                        value.TryGetInt32(out var number) ? $" Code {number}." : "";
-            if (!root.TryGetProperty("message", out value) || value.ValueKind != JsonValueKind.String)
+            if (!TryReadField(root, "message", out value) || value.ValueKind != JsonValueKind.String)
                 return context + code;
             try
             {
@@ -330,7 +343,21 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
         }
 
         private static bool Matches(JsonElement root, string name, string expected) =>
-            root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.ValueEquals(expected);
+            TryReadField(root, name, out _, expected);
+
+        private static bool TryReadField(JsonElement root, string name, out JsonElement value, string? expected = null)
+        {
+            // JsonDocument defers decoding escaped property names and string values.
+            try
+            {
+                return root.TryGetProperty(name, out value) &&
+                    (expected == null || value.ValueKind == JsonValueKind.String && value.ValueEquals(expected));
+            }
+            catch (InvalidOperationException error)
+            {
+                throw new InvalidDataException("Invalid Unicode in a Discord IPC field.", error);
+            }
+        }
 
         private async Task<JsonDocument> ReadMessageAsync(CancellationToken token)
         {
@@ -353,6 +380,7 @@ public sealed class DiscordService : IDiscordPresence, IAsyncDisposable
                     throw new InvalidDataException("Unknown IPC opcode.");
                 var data = new byte[length];
                 await pipe.ReadExactlyAsync(data, frame.Token).ConfigureAwait(false);
+                frame.Token.ThrowIfCancellationRequested();
                 if (opcode == 2)
                 {
                     const string closed = "Discord closed the session (CLOSE).";

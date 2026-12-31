@@ -78,6 +78,60 @@ public sealed class NetworkTests
         Assert.False(limitedPermissions.IsOnXmb);
     }
 
+    [Theory]
+    [InlineData("Disney Infinity 2.0", "Disney Infinity 2.0")]
+    [InlineData("Game 01.02", "Game")]
+    [InlineData("Game v1.2.3", "Game")]
+    [InlineData("日本語&#13;&#10;\t🚴🏽‍♀️&nbsp; \u202eTitle\u202c v01.00", "日本語 🚴🏽‍♀️ Title")]
+    [InlineData("A\u0001B\u0085C\u2028D", "A B C D")]
+    [InlineData("🎮", "🎮")]
+    public void TitlesKeepMeaningfulNumbersAndUnicodeOnOneLine(string displayed, string expected)
+    {
+        const string id = "<a href='/tpl/BCUS98111-ver.xml?cache=1#version'>BCUS98111</a>";
+        var game = Assert.IsType<GameInfo>(new HtmlParserService().Parse(id + "<span>" + displayed + "</span>"));
+        Assert.Equal("BCUS98111", game.TitleId);
+        Assert.Equal(expected, game.Name);
+    }
+
+    [Fact]
+    public void MemoryLinkWithParametersStillIdentifiesXmb()
+    {
+        const string memory = "<a href='/games.ps3?sort#list'>MEM: 2,002 MB (XMB)</a>";
+        var menu = Assert.IsType<GameInfo>(new HtmlParserService().Parse(Game + memory + Thermal));
+        Assert.True(menu.IsOnXmb);
+        Assert.Null(menu.TitleId);
+    }
+
+    [Fact]
+    public void InvisibleSeparatorDoesNotHideTheFollowingTitle()
+    {
+        const string html = "<a href='/BCUS98111-ver.xml'>BCUS98111</a><span>&#8203;</span><span>MotorStorm</span>";
+        var game = Assert.IsType<GameInfo>(new HtmlParserService().Parse(html + Thermal));
+        Assert.Equal("MotorStorm", game.Name);
+    }
+
+    [Fact]
+    public void MismatchedUpdateLinksCannotBypassTheIdCheckAsLegacyLinks()
+    {
+        const string wrong = "<a target='_blank' href='/tpl/BCUS11111-ver.xml'>BCUS22222</a> Wrong title";
+        var result = Assert.IsType<GameInfo>(new HtmlParserService().Parse(wrong + Thermal));
+        Assert.True(result.IsOnXmb);
+        Assert.Null(result.TitleId);
+    }
+
+    [Theory]
+    [InlineData("<a href='/games.ps3'>MEM: 2048 KB</a>")]
+    [InlineData("<a href='/browser.ps3$slaunch'>MEM: 1000 KB</a>")]
+    [InlineData("<a href='/browser.ps3$slaunch#list'>MEM: 1000 KB</a>")]
+    [InlineData("<a href='/tpl/BCUS99999-ver.xml'>BCUS99999</a>")]
+    public void MissingGameNameDoesNotConsumeMemoryOrAnotherId(string next)
+    {
+        const string id = "<a href='/BCUS98111-ver.xml'>BCUS98111</a>";
+        var game = Assert.IsType<GameInfo>(new HtmlParserService().Parse(id + next + Thermal));
+        Assert.Equal("Unknown", game.Name);
+        Assert.Equal("BCUS98111", game.TitleId);
+    }
+
     [Fact]
     public void ExcessiveNestingReturnsAnUnavailableReading()
     {
@@ -341,6 +395,24 @@ public sealed class NetworkTests
         Assert.True(handler.Disposed);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("application/octet-stream")]
+    public async Task UnlabelledMaintenancePageCannotBeCachedAsACover(string? mediaType)
+    {
+        var handler = new Handler((request, _) =>
+        {
+            var missing = request.RequestUri!.AbsolutePath.Contains("/US/");
+            var body = new ByteArrayContent(missing ? "<html>Maintenance</html>"u8.ToArray() : [0xff, 0xd8, 0xff]);
+            if (mediaType != null)
+                body.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+            return Reply(body, HttpStatusCode.OK);
+        });
+        using var images = new GameImageService(handler);
+        Assert.EndsWith("/EN/BCUS98111.jpg", await images.GetImageAsync("BCUS98111"));
+        Assert.Equal(2, handler.Calls);
+    }
+
     [Fact]
     public async Task CoverSkipsEmptySuccessAndRecoversFromBrokenTransport()
     {
@@ -405,6 +477,47 @@ public sealed class NetworkTests
         stop.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(Guard));
         Assert.EndsWith("/US/BCUS98111.jpg", await images.GetImageAsync("BCUS98111"));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task RetryAfterAlsoStopsOtherLookupsBetweenRegions(HttpStatusCode status)
+    {
+        var first = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new Handler((request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/ps3/cover/US/BLUS31493.jpg")
+                return first.Task.WaitAsync(Guard, token);
+            var response = new HttpResponseMessage(status);
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMinutes(3));
+            return Task.FromResult(response);
+        });
+        using var images = new GameImageService(handler);
+        var pending = images.GetImageAsync("BLUS31493");
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal("bcus98111", await images.GetImageAsync("BCUS98111"));
+        first.SetResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        Assert.Equal("blus31493", await pending.WaitAsync(Guard));
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task LateFailureCannotReplaceACoverFoundByAConcurrentLookup()
+    {
+        var first = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        var handler = new Handler((_, token) => Interlocked.Increment(ref attempts) == 1
+            ? first.Task.WaitAsync(Guard, token)
+            : Reply(new ByteArrayContent([0xff, 0xd8, 0xff]), HttpStatusCode.OK));
+        using var images = new GameImageService(handler, fallbackAsset: "xmb");
+        var pending = images.GetImageAsync("BLUS31493");
+        var image = await images.GetImageAsync("BLUS31493");
+        Assert.EndsWith("/US/BLUS31493.jpg", image);
+        first.SetException(new HttpRequestException("Transport interrupted."));
+        Assert.Equal(image, await pending.WaitAsync(Guard));
+        Assert.Equal(image, await images.GetImageAsync("BLUS31493"));
+        Assert.Equal(2, handler.Calls);
     }
 
     [Fact]

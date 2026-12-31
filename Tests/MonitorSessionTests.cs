@@ -99,6 +99,16 @@ public sealed class MonitorSessionTests
     }
 
     [Fact]
+    public async Task AlreadyCanceledMonitorDoesNotTouchWindowsStartupOrPublish()
+    {
+        var calls = 0;
+        var token = new CancellationToken(true);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => MonitorSession.RunPollingAsync(
+            new Config(), _ => calls++, (_, _) => throw new InvalidOperationException(), _ => calls++, token));
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
     public async Task RegistryDeniedStillPollsAndShowsActionableWarning()
     {
         using var stop = new CancellationTokenSource(Guard);

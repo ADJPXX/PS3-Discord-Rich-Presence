@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -104,7 +105,14 @@ public partial class App
         var text = $"PS3 Discord Rich Presence\n{status}";
         if (text.Length <= 127)
             return text;
-        var end = char.IsHighSurrogate(text[125]) ? 125 : 126;
+        var end = 0;
+        while (end < 126)
+        {
+            var length = StringInfo.GetNextTextElementLength(text.AsSpan(end));
+            if (end + length > 126)
+                break;
+            end += length;
+        }
         return text[..end] + "…";
     }
 

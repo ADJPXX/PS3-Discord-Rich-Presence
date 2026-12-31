@@ -47,16 +47,18 @@ public sealed class WebManService : IDisposable
             // The search may have taken several seconds. Confirm the page is still live.
             var endpoint = StatusUri(found);
             var verified = await ReadPageAsync(_httpClient, endpoint, _parser, true, token).ConfigureAwait(false);
-            if (verified.Game == null)
-                return reading with { Detail = $"{reading.Detail} Could not confirm webMAN at {found}." };
-            var error = await ConfigService.SaveAddressAsync(path, config.Ps3Ip, found, token).ConfigureAwait(false);
-            if (error != null)
-                return reading with { Detail = $"{reading.Detail} {error}" };
-            _status = endpoint;
-            config.Ps3Ip = found.ToString();
-            _misses = 0;
-            await discovery.ResetAsync().ConfigureAwait(false);
-            return verified;
+            var error = verified.Game == null
+                ? $"Could not confirm webMAN at {found}."
+                : await ConfigService.SaveAddressAsync(path, config.Ps3Ip, found, token).ConfigureAwait(false);
+            if (error == null)
+            {
+                _status = endpoint;
+                config.Ps3Ip = found.ToString();
+                _misses = 0;
+                await discovery.ResetAsync().ConfigureAwait(false);
+                return verified;
+            }
+            discovery.ReportFailure(error);
         }
 
         return reading with { Detail = $"{reading.Detail} {discovery.Notice}" };
@@ -128,7 +130,7 @@ public sealed class WebManService : IDisposable
                               !html.Contains("/cpursx.ps3?up", StringComparison.OrdinalIgnoreCase)))
                 return Unavailable(true, "Missing webMAN identifiers.");
 
-            var game = parser.Parse(html);
+            var game = parser.Parse(html, discovery);
             deadline.Token.ThrowIfCancellationRequested();
             return game is null
                 ? Unavailable(true, "The response does not contain a recognized webMAN status page.")

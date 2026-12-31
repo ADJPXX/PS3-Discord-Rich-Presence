@@ -76,6 +76,8 @@ public sealed class DiscordServiceTests
     [InlineData(1, "{}")]
     [InlineData(1, "{")]
     [InlineData(1, "null")]
+    [InlineData(1, """{"cmd":"DISPATC\uD800","evt":"READY"}""")]
+    [InlineData(1, """{"cm\uD800":"DISPATCH","evt":"READY"}""")]
     [InlineData(1, "{\"cmd\":\"DISPATCH\",\"evt\":\"ERROR\"}")]
     [InlineData(2, "{}")]
     [InlineData(9, "{}")]
@@ -176,6 +178,21 @@ public sealed class DiscordServiceTests
     }
 
     [Fact]
+    public async Task CancellationAsTheFinalReadyBytesArriveCannotPublishAConnection()
+    {
+        using var cancel = new CancellationTokenSource();
+        var pipe = new ScriptedPipe { OnJsonRead = cancel.Cancel };
+        await using var service = Service(pipe);
+        var connecting = service.ConnectAsync(cancel.Token);
+        await pipe.SentAsync();
+        pipe.Ready();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting.WaitAsync(Guard));
+        Assert.False(service.IsPipeConnected);
+        Assert.Equal(1, pipe.CloseCount);
+    }
+
+    [Fact]
     public async Task UpdateWaitsForMatchingAcknowledgementAndSerializesTimestampInSeconds()
     {
         var pipe = new ScriptedPipe();
@@ -219,6 +236,45 @@ public sealed class DiscordServiceTests
         var activity = frame.Json.GetProperty("args").GetProperty("activity");
         Assert.Equal(prefix, activity.GetProperty("name").GetString());
         Assert.Equal(prefix, activity.GetProperty("assets").GetProperty("large_text").GetString());
+        pipe.Acknowledge(frame);
+        Assert.True(await update.WaitAsync(Guard));
+    }
+
+    [Theory]
+    [InlineData(127, "e\u0301")]
+    [InlineData(124, "👍🏽")]
+    [InlineData(124, "🇧🇷")]
+    [InlineData(121, "👨‍👩‍👧")]
+    public async Task TruncationKeepsCompleteTextElementsInActivityFields(int asciiCount, string suffix)
+    {
+        var pipe = new ScriptedPipe();
+        await using var service = Service(pipe);
+        await ConnectAsync(service, pipe);
+        var prefix = new string('a', asciiCount);
+        var text = prefix + suffix;
+        var update = service.UpdateAsync(new GameInfo { Name = text }, text, "art", null, default);
+        var frame = await pipe.SentAsync();
+        var activity = frame.Json.GetProperty("args").GetProperty("activity");
+        Assert.Equal(prefix, activity.GetProperty("name").GetString());
+        Assert.Equal(prefix, activity.GetProperty("details").GetString());
+        Assert.Equal(prefix, activity.GetProperty("state").GetString());
+        Assert.Equal(prefix, activity.GetProperty("assets").GetProperty("large_text").GetString());
+        pipe.Acknowledge(frame);
+        Assert.True(await update.WaitAsync(Guard));
+    }
+
+    [Fact]
+    public async Task OversizeFirstTextElementDoesNotPublishEmptyFields()
+    {
+        var pipe = new ScriptedPipe();
+        await using var service = Service(pipe);
+        await ConnectAsync(service, pipe);
+        var text = "x" + new string('\u0301', 80);
+        var update = service.UpdateAsync(new GameInfo { Name = text }, text, "art", null, default);
+        var frame = await pipe.SentAsync();
+        var activity = frame.Json.GetProperty("args").GetProperty("activity");
+        Assert.Equal("PlayStation 3", activity.GetProperty("details").GetString());
+        Assert.False(activity.TryGetProperty("state", out _));
         pipe.Acknowledge(frame);
         Assert.True(await update.WaitAsync(Guard));
     }
@@ -288,6 +344,26 @@ public sealed class DiscordServiceTests
         Assert.False(service.IsPipeConnected);
         Assert.True(pipe.Closed);
         Assert.NotNull(service.LastError);
+    }
+
+    [Fact]
+    public async Task MalformedUnicodeInResponseCommandCannotFaultTheReaderOrPreventReconnect()
+    {
+        var first = new ScriptedPipe();
+        var next = new ScriptedPipe();
+        var pipes = new Queue<Stream>([first, next]);
+        await using var service = new DiscordService(ClientId, (_, _) => Task.FromResult(pipes.Dequeue()), Guard);
+        await ConnectAsync(service, first);
+        var clear = service.ClearActivityAsync(default);
+        var request = await first.SentAsync();
+        const string reply = """{"cmd":"SET_ACTIVIT\uD800","nonce":"NONCE"}""";
+        first.Enqueue(1, Encoding.UTF8.GetBytes(reply.Replace("NONCE", request.Nonce)));
+
+        Assert.False(await clear.WaitAsync(Guard));
+        Assert.True(first.Closed);
+        Assert.False(service.IsPipeConnected);
+        await ConnectAsync(service, next);
+        Assert.Null(service.LastError);
     }
 
     [Fact]
@@ -434,6 +510,7 @@ public sealed class DiscordServiceTests
         public bool Closed => CloseCount > 0;
         public bool BlockWrites { get; set; }
         public bool FailWrite { get; set; }
+        public Action? OnJsonRead { get; init; }
 
         public void EndInput() => _incoming.Writer.TryComplete();
         public void Ready() => EnqueueJson(new { cmd = "DISPATCH", evt = "READY" });
@@ -469,6 +546,8 @@ public sealed class DiscordServiceTests
             var count = Math.Min(3, Math.Min(buffer.Length, _unread.Length));
             _unread[..count].CopyTo(buffer);
             _unread = _unread[count..];
+            if (_unread.IsEmpty && count > 0 && buffer.Span[count - 1] == (byte)'}')
+                OnJsonRead?.Invoke();
             return count;
         }
 

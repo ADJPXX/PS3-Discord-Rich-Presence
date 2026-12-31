@@ -101,8 +101,10 @@ internal sealed class MonitorSession : IAsyncDisposable
         Func<CancellationToken, Action<PollResult>, Task<PollResult>> poll, Action<MonitorView> publish, CancellationToken token,
         Func<TimeSpan, CancellationToken, Task>? wait = null)
     {
+        token.ThrowIfCancellationRequested();
         wait ??= Task.Delay;
         var warning = ConfigureStartup(config, applyStartup);
+        token.ThrowIfCancellationRequested();
         publish(new MonitorView(config.HideToTray, "Connecting to the PS3 and Discord.", warning)
         {
             ConsoleAddress = config.Ps3Ip
@@ -113,7 +115,7 @@ internal sealed class MonitorSession : IAsyncDisposable
             {
                 Phase = MonitorPhase.Monitoring,
                 Sample = result,
-                CheckedAt = DateTimeOffset.UtcNow,
+                CheckedAt = result.ReadAt ?? DateTimeOffset.UtcNow,
                 ConsoleAddress = config.Ps3Ip
             });
         }

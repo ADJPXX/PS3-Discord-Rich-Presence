@@ -27,6 +27,9 @@ internal sealed class ConsoleDiscovery : IAsyncDisposable
 
     internal string? Notice { get; private set; }
 
+    // Retain the reason through the cooldown instead of displaying a stale "Found" notice.
+    internal void ReportFailure(string reason) => Notice = reason;
+
     internal IPAddress? Check(string? saved, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -56,9 +59,10 @@ internal sealed class ConsoleDiscovery : IAsyncDisposable
         {
             return await _search(saved, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            return new(null, "Search canceled.");
+            return new(null, token.IsCancellationRequested
+                ? "Search canceled." : "Local search timed out. Verify the PS3 IP.");
         }
         catch (Exception error) when (error is NetworkInformationException or SocketException or
                                       UnauthorizedAccessException or System.IO.IOException or HttpRequestException or

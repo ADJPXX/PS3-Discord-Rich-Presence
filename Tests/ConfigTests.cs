@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using PS3DiscordRichPresence.Models;
@@ -136,6 +137,76 @@ public sealed class ConfigTests : IDisposable
     }
 
     [Fact]
+    public async Task InvalidUtf8AfterBomCannotBeSilentlyRewrittenDuringDiscovery()
+    {
+        byte[] damaged = [.. Encoding.UTF8.GetPreamble(), .. "{\"Ip\":\"192.168.1.35\",\"Label\":\""u8,
+            0xff, .. "\"}"u8];
+        await File.WriteAllBytesAsync(ConfigPath, damaged);
+        using var stop = new CancellationTokenSource(Limit);
+        Assert.NotNull(await ConfigService.SaveAddressAsync(ConfigPath, "192.168.1.35", IPAddress.Loopback, stop.Token));
+        Assert.Equal(damaged, await File.ReadAllBytesAsync(ConfigPath));
+        Assert.Single(Directory.GetFiles(_directory));
+
+        var warning = "";
+        await ConfigService.ReadJsonAsync(ConfigPath, Poll, stop.Token, message =>
+        {
+            warning = message;
+            File.WriteAllText(ConfigPath, Valid);
+        });
+        Assert.Contains("UTF-8", warning);
+    }
+
+    [Theory]
+    [InlineData("utf-8")]
+    [InlineData("utf-16")]
+    [InlineData("utf-16BE")]
+    [InlineData("utf-32")]
+    [InlineData("utf-32BE")]
+    public async Task DiscoveryChangesOnlyTheRootAddressAndPreservesEncoding(string name)
+    {
+        var encoding = Encoding.GetEncoding(name);
+        const string prefix = "{\"Other\":[{\"Ip\":\"192.168.1.35\"},\"中文\"],\r\n  \"\\u0049p\" : \"";
+        const string suffix = "\", \"MinimizeToTray\":false}\r\n";
+        await File.WriteAllTextAsync(ConfigPath, prefix + "192.168.1.35" + suffix, encoding);
+
+        Assert.Null(await ConfigService.SaveAddressAsync(ConfigPath, "192.168.1.35", IPAddress.Loopback, default));
+        byte[] expected = [.. encoding.GetPreamble(), .. encoding.GetBytes(prefix + "127.0.0.1" + suffix)];
+        Assert.Equal(expected, await File.ReadAllBytesAsync(ConfigPath));
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"Nested":{"Ip":"other"}}""")]
+    [InlineData("""{"Ip":null}""")]
+    public async Task DiscoveryCanSupplyAMissingOrNullAddress(string json)
+    {
+        await File.WriteAllTextAsync(ConfigPath, json);
+        var previous = JsonSerializer.Deserialize<Config>(json)!.Ps3Ip;
+        Assert.Null(await ConfigService.SaveAddressAsync(ConfigPath, previous, IPAddress.Loopback, default));
+        using var result = JsonDocument.Parse(await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal("127.0.0.1", result.RootElement.GetProperty("Ip").GetString());
+    }
+
+    [Fact]
+    public async Task MissingAddressUsesExistingNewlineAndIndentation()
+    {
+        const string original = "{\r\n    \"Other\": {\"Ip\":\"ignored\"}\r\n}\r\n";
+        await File.WriteAllTextAsync(ConfigPath, original);
+        Assert.Null(await ConfigService.SaveAddressAsync(ConfigPath, new Config().Ps3Ip, IPAddress.Loopback, default));
+        Assert.Equal("{\r\n    \"Ip\": \"127.0.0.1\",\r\n    \"Other\": {\"Ip\":\"ignored\"}\r\n}\r\n",
+            await File.ReadAllTextAsync(ConfigPath));
+    }
+
+    [Fact]
+    public async Task DuplicateAddressesCannotBeRewrittenAmbiguously()
+    {
+        const string json = """{"Ip":"192.168.1.35","Ip":"192.168.1.36"}""";
+        await File.WriteAllTextAsync(ConfigPath, json);
+        Assert.NotNull(await ConfigService.SaveAddressAsync(ConfigPath, "192.168.1.36", IPAddress.Loopback, default));
+        Assert.Equal(json, await File.ReadAllTextAsync(ConfigPath));
+    }
+
+    [Fact]
     public async Task OversizedConfigCanBeRepairedWithoutDeserializingIt()
     {
         await File.WriteAllTextAsync(ConfigPath, new string(' ', ConfigService.MaximumFileBytes) + Valid);
@@ -199,6 +270,25 @@ public sealed class ConfigTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(TimeSpan.FromSeconds(2)));
         using var exclusive = File.Open(ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         Assert.True(exclusive.Length > 0);
+    }
+
+    [Fact]
+    public async Task RepeatedMissingFileAfterTemplateCreationWaitsForTheNextPoll()
+    {
+        using var stop = new CancellationTokenSource(Limit);
+        var reads = 0;
+        var notice = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = ConfigService.ReadJsonAsync(ConfigPath, TimeSpan.FromMinutes(1), stop.Token,
+            message => notice.TrySetResult(message), (_, _) =>
+            {
+                Assert.True(++reads <= 2);
+                throw new FileNotFoundException();
+            });
+        Assert.Contains("still missing", await notice.Task.WaitAsync(stop.Token));
+        Assert.Equal(2, reads);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Single(Directory.GetFiles(_directory));
     }
 
     [Fact]

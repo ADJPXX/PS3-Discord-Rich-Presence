@@ -21,6 +21,17 @@ public sealed class DesktopLifetimeTests
         Assert.Equal(127, App.TrayText(new string('a', 500)).Length);
     }
 
+    [Theory]
+    [InlineData("🚴🏽‍♀️")]
+    [InlineData("🇧🇷")]
+    [InlineData("a\u0301")]
+    public void TruncatedTooltipsPreserveWholeTextElements(string element)
+    {
+        var prefix = App.TrayText("");
+        var message = new string('a', 126 - prefix.Length - (element.Length - 1));
+        Assert.Equal(prefix + message + "…", App.TrayText(message + element + "more"));
+    }
+
     [Fact]
     public async Task DashboardIsVisibleOnlyInWindowModeAndReloadWaitsForCleanup()
     {

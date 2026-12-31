@@ -37,6 +37,17 @@ public sealed class EquivalentCoverTests
     }
 
     [Fact]
+    public async Task ConflictingCatalogIdsAreSkippedWithoutDiscardingOtherGames()
+    {
+        var handler = new Handler(path => path is "/ps3/cover/EN/BCES01893.jpg" or "/ps3/cover/EN/BLES01984.jpg",
+            () => Catalog + "\nBCES01893 = Different game\nBCES01893 = Gran Turismo 6\n");
+        using var images = new GameImageService(handler, fallbackAsset: "xmb");
+        Assert.Equal("xmb", await images.GetImageAsync("NPEA00502"));
+        Assert.EndsWith("/EN/BLES01984.jpg", await images.GetImageAsync("BLUS31493"));
+        Assert.Equal(1, handler.CatalogRequests);
+    }
+
+    [Fact]
     public async Task LateOriginalRegionWinsWithoutFetchingTheCatalog()
     {
         var handler = new Handler(path => path == "/ps3/cover/HU/BLUS31493.jpg");
@@ -263,6 +274,63 @@ public sealed class EquivalentCoverTests
         Assert.Equal(1, handler.Requests);
     }
 
+    [Fact]
+    public async Task SwitchingBackReusesCoversAndDoesNotConfuseNamesForUnlistedIds()
+    {
+        var handler = new Handler(path => path is "/ps3/cover/EN/BLES01984.jpg" or "/ps3/cover/EN/BCES01893.jpg");
+        using var images = new GameImageService(handler);
+        var first = await images.GetImageAsync("NPUB31601", "MXGP - The Official Motocross Videogame", default);
+        Assert.EndsWith("/BLES01984.jpg", first);
+        Assert.EndsWith("/BCES01893.jpg", await images.GetImageAsync("NPEA00502"));
+        var calls = handler.Paths.Count;
+        Assert.Equal(first, await images.GetImageAsync("npub31601", "MXGP - The Official Motocross Videogame", default));
+        Assert.Equal(calls, handler.Paths.Count);
+        Assert.EndsWith("/BCES01893.jpg", await images.GetImageAsync("NPUB31601", "Gran Turismo 6", default));
+    }
+
+    [Fact]
+    public async Task TransientFailureKeepsThePreviousCoverForABoundedTime()
+    {
+        var clock = new CoverClock();
+        var failing = false;
+        var handler = new Handler(_ => failing ? throw new HttpRequestException() : true);
+        using var images = new GameImageService(handler, clock: clock, fallbackAsset: "xmb");
+        var url = await images.GetImageAsync("BCUS98111");
+        Assert.EndsWith("/BCUS98111.jpg", url);
+        clock.Now = clock.Now.AddMinutes(61);
+        failing = true;
+        Assert.Equal(url, await images.GetImageAsync("BCUS98111"));
+        Assert.Equal(2, handler.Paths.Count);
+        Assert.Equal(url, await images.GetImageAsync("BCUS98111"));
+        Assert.Equal(2, handler.Paths.Count);
+        clock.Now = clock.Now.AddHours(2);
+        Assert.Equal("xmb", await images.GetImageAsync("BCUS98111"));
+    }
+
+    [Fact]
+    public async Task RetryAfterAppliesAcrossTitlesAndExpires()
+    {
+        var clock = new CoverClock();
+        var handler = new RateLimited();
+        using var images = new GameImageService(handler, clock: clock);
+        Assert.Equal("blus31493", await images.GetImageAsync("BLUS31493"));
+        clock.Now = clock.Now.AddMinutes(2);
+        Assert.Equal("bcus98111", await images.GetImageAsync("BCUS98111"));
+        Assert.Equal(1, handler.Requests);
+        clock.Now = clock.Now.AddMinutes(2);
+        await images.GetImageAsync("BCUS98111");
+        Assert.Equal(2, handler.Requests);
+    }
+
+    [Fact]
+    public async Task HtmlWithTitleShapedLinesCannotSupplyAlternateIds()
+    {
+        var handler = new Handler(path => path.EndsWith("/BLES01984.jpg"), () =>
+            "<html>Service unavailable\n" + Catalog + "\n</html>");
+        using var images = new GameImageService(handler, fallbackAsset: "xmb");
+        Assert.Equal("xmb", await images.GetImageAsync("BLUS31493"));
+    }
+
     private sealed class RateLimited : HttpMessageHandler
     {
         internal int Requests;
@@ -270,7 +338,9 @@ public sealed class EquivalentCoverTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Interlocked.Increment(ref Requests);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMinutes(3));
+            return Task.FromResult(response);
         }
     }
 

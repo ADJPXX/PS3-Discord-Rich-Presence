@@ -169,9 +169,9 @@ public sealed class PresenceMonitorTests
             await _monitor.PollAsync(Token);
         await _discord.Received(2).UpdateAsync(game, null, "cover", Arg.Any<DateTime?>(), Token);
 
-        _discord.IsPipeConnected.Returns(false);
+        _discord.IsPipeConnected.Returns(false, true);
         _discord.ConnectAsync(Token).Returns(true);
-        await _monitor.PollAsync(Token);
+        Assert.True((await _monitor.PollAsync(Token)).DiscordOnline);
         await _discord.Received(3).UpdateAsync(game, null, "cover", Arg.Any<DateTime?>(), Token);
     }
 
@@ -190,11 +190,70 @@ public sealed class PresenceMonitorTests
         Assert.Same(game, early.Reading.Game);
         Assert.Contains("PS3: ✅ Online", early.DisplayText);
         Assert.DoesNotContain("confirmed", early.Describe(null));
+        var readAt = _clock.Now;
+        _clock.Now = _clock.Now.AddSeconds(5);
         ready.SetResult(false);
         var final = await poll;
+        Assert.Equal(readAt, early.ReadAt);
+        Assert.Equal(readAt, final.ReadAt);
         Assert.False(final.CheckingDiscord);
         Assert.False(final.DiscordOnline);
         Assert.True(final.Ps3Online);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ClosedPipeAfterReadySkipsCoverAndCannotReportOnline(bool hasGame)
+    {
+        SetStatus(hasGame ? new GameInfo { Name = "Journey", TitleId = "BCUS98316" } : null, hasGame);
+        _discord.IsPipeConnected.Returns(false);
+        _discord.ConnectAsync(Token).Returns(true);
+        _discord.LastError.Returns("The pipe closed after READY.");
+
+        var result = await _monitor.PollAsync(Token);
+        Assert.False(result.DiscordOnline);
+        Assert.Equal(hasGame, result.Ps3Online);
+        Assert.Contains("closed after READY", result.Describe(null));
+        await _getImage.DidNotReceiveWithAnyArgs().Invoke(null!, default);
+        await _discord.DidNotReceiveWithAnyArgs().UpdateAsync(null!, null, "", null, default);
+    }
+
+    [Fact]
+    public async Task CancellationDuringHandshakeSkipsTheCoverLookup()
+    {
+        using var stop = new CancellationTokenSource();
+        var token = stop.Token;
+        var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
+        _readStatus(token).Returns(new WebManReading(game, true, null));
+        _discord.IsPipeConnected.Returns(false);
+        _discord.ConnectAsync(token).Returns(_ =>
+        {
+            stop.Cancel();
+            return Task.FromResult(true);
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _monitor.PollAsync(token));
+        await _getImage.DidNotReceiveWithAnyArgs().Invoke(null!, default);
+    }
+
+    [Fact]
+    public async Task DroppedPipeAfterAcknowledgementDoesNotCacheAnInactiveSession()
+    {
+        var game = new GameInfo { Name = "Journey", TitleId = "BCUS98316" };
+        SetStatus(game);
+        _discord.UpdateAsync(game, null, "cover", Arg.Any<DateTime?>(), Token).Returns(_ =>
+        {
+            _discord.IsPipeConnected.Returns(false);
+            return Task.FromResult(true);
+        }, _ => Task.FromResult(true));
+
+        var dropped = await _monitor.PollAsync(Token);
+        Assert.False(dropped.DiscordOnline);
+        Assert.DoesNotContain("confirmed", dropped.Describe(null));
+        _discord.IsPipeConnected.Returns(true);
+        Assert.True((await _monitor.PollAsync(Token)).DiscordOnline);
+        await _discord.Received(2).UpdateAsync(game, null, "cover", Arg.Any<DateTime?>(), Token);
     }
 
     [Fact]

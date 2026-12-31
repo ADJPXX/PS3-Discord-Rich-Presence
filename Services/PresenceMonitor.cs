@@ -16,6 +16,7 @@ internal sealed record PollResult(bool DiscordOnline, WebManReading Reading, str
     internal const string OfflineLabel = "❌ Offline";
 
     internal bool CheckingDiscord { get; init; }
+    internal DateTimeOffset? ReadAt { get; init; }
     private string DiscordStatus => CheckingDiscord ? "Checking" : DiscordOnline ? "✅ Online" : OfflineLabel;
     public bool Ps3Online => Reading.Game is not null;
     private string ConsoleStatus => Ps3Online ? "✅ Online" :
@@ -61,6 +62,7 @@ internal sealed class PresenceMonitor(
 
     internal async Task<PollResult> PollAsync(CancellationToken token, Action<PollResult>? onReading = null)
     {
+        token.ThrowIfCancellationRequested();
         var reading = await readStatus(token);
         token.ThrowIfCancellationRequested();
         var game = reading.Game;
@@ -72,7 +74,8 @@ internal sealed class PresenceMonitor(
             _lastReading = identity;
             onReading?.Invoke(new PollResult(false, reading, null, "Waiting for Discord.")
             {
-                CheckingDiscord = true
+                CheckingDiscord = true,
+                ReadAt = checkedAt
             });
             token.ThrowIfCancellationRequested();
         }
@@ -83,6 +86,9 @@ internal sealed class PresenceMonitor(
             _clearConfirmed = false;
             _lastConfirmed = null;
             connected = await discord.ConnectAsync(token);
+            token.ThrowIfCancellationRequested();
+            // The reader may have ended between READY and the continuation of this poll.
+            connected = connected && discord.IsPipeConnected;
         }
 
         if (game is null)
@@ -95,14 +101,16 @@ internal sealed class PresenceMonitor(
                 _lastConfirmed = null;
                 if (connected && !_clearConfirmed)
                 {
-                    _clearConfirmed = await discord.ClearActivityAsync(token);
+                    var cleared = await discord.ClearActivityAsync(token);
+                    token.ThrowIfCancellationRequested();
+                    _clearConfirmed = cleared && discord.IsPipeConnected;
                     connected = _clearConfirmed;
                 }
             }
             var detail = !connected ? discord.LastError :
                 _clearConfirmed ? "Discord confirmed that the activity was removed." :
                 "Discord connected. Waiting for a valid PS3 reading.";
-            return new PollResult(connected, reading, null, detail);
+            return new PollResult(connected, reading, null, detail) { ReadAt = checkedAt };
         }
 
         _consecutiveFailures = 0;
@@ -128,16 +136,14 @@ internal sealed class PresenceMonitor(
             if (activity != _lastConfirmed)
             {
                 connected = await discord.UpdateAsync(game, temperatures, image, _startedAt, token);
-                _lastConfirmed = connected ? activity : null;
+                token.ThrowIfCancellationRequested();
             }
-            else if (!discord.IsPipeConnected)
-            {
-                // The pipe may have closed while resolving the cover, even on a cache hit.
-                connected = false;
-                _lastConfirmed = null;
-            }
+
+            // A confirmation belongs to the current IPC session, including on a cache hit.
+            connected = connected && discord.IsPipeConnected;
+            _lastConfirmed = connected ? activity : null;
         }
         return new PollResult(connected, reading, temperatures,
-            connected ? "Discord confirmed the current activity." : discord.LastError);
+            connected ? "Discord confirmed the current activity." : discord.LastError) { ReadAt = checkedAt };
     }
 }

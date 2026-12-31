@@ -65,7 +65,7 @@ With `AutoDetectIp` enabled, discovery starts when a valid JSON configuration ha
 
 - The app looks for the webMAN status page on one directly connected private IPv4 network with a gateway, using Ethernet or Wi-Fi. It limits the search to the local /24 or a smaller subnet and skips the PC, gateway and configured address. IPv6 addresses can be set manually.
 - It requests only `/cpursx.ps3` over HTTP, without redirects or proxies. A search uses up to six simultaneous requests and a 75-second time limit. Searches start at most once every five minutes within a session.
-- Only a single recognizable webMAN response can replace `Ip`. If the search is ambiguous or times out, the existing file stays intact. The app preserves other JSON settings and checks for manual changes before replacing the file.
+- Only a single recognizable webMAN response can replace `Ip`. If the search is ambiguous or times out, the existing file stays intact. The app updates only the top-level `Ip` value and preserves the file's formatting and encoding. It checks for manual edits before replacement. If the file contains duplicate `Ip` keys or invalid text encoding, fix the configuration and reload it to retry discovery.
 - Use **Copy diagnostics** in the tray menu to check progress. On a shared network, with multiple consoles, or if you want to prevent local discovery requests, set `AutoDetectIp` to `false` and enter the console IP yourself.
 
 A router can assign a different address when the PS3 reconnects. A DHCP reservation for the console can keep its address stable.
@@ -131,6 +131,8 @@ The app checks the original PS3 title ID across GameTDB's cover regions first. I
 
 The search tries up to four matching IDs, favoring disc releases and different regions. Only the Discord image URL can change. The original ID, title and elapsed time stay the same. A slow search continues in the background for up to 25 seconds total. A later poll picks up the cover. No configuration changes are needed.
 
+The monitor keeps up to 16 recent lookups in memory. It checks successful covers again after an hour and can keep the previous image for up to one more hour during a temporary outage. A complete search with no match is retried after five minutes. A rate limit from the cover server pauses new cover requests across games. Reloading the configuration starts a new session with an empty cache.
+
 GameTDB may use different names for regional releases or list unrelated games under the same title. When the search fails, the built-in Discord application uses the `xmb` icon. Custom applications fall back to the original ID in lowercase.
 
 ## Build and tests
@@ -142,7 +144,7 @@ dotnet restore .\PS3DiscordRichPresence.sln
 dotnet test .\PS3DiscordRichPresence.sln -c Release --no-restore
 ```
 
-The xUnit suite uses temporary configuration files, simulated HTTP responses, NSubstitute, local named pipes and the desktop UI. It checks automatic IP recovery, multiple-console conflicts, offline and mixed connection states, invalid webMAN readings, partial Discord messages, repeated tray menu openings, dashboard recovery, reloading and shutdown. The release workflow runs the suite before publishing a self-contained, single-file `win-x64` executable. End users do not need to install the .NET runtime separately.
+The xUnit suite uses temporary configuration files, simulated HTTP responses, NSubstitute, local named pipes and the desktop UI. It checks automatic IP recovery, multiple-console conflicts, offline and mixed connection states, invalid webMAN readings, partial Discord messages, Unicode titles, regional covers, rate limits, repeated tray menu openings, dashboard recovery, reloading and shutdown. The release workflow runs the suite before publishing a self-contained, single-file `win-x64` executable. End users do not need to install the .NET runtime separately.
 
 ## Contributing
 

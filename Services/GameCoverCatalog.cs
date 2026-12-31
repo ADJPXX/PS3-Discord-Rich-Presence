@@ -51,7 +51,8 @@ internal sealed class GameCoverCatalog(HttpClient client, TimeProvider clock)
                     _titles = titles;
                     _expires = clock.GetUtcNow().AddDays(1);
                 }
-                catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException)
+                catch (Exception error) when (error is HttpRequestException or IOException or
+                                              InvalidDataException or DecoderFallbackException)
                 {
                     token.ThrowIfCancellationRequested();
                     _expires = clock.GetUtcNow().AddMinutes(5);
@@ -72,8 +73,13 @@ internal sealed class GameCoverCatalog(HttpClient client, TimeProvider clock)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         await response.Content.LoadIntoBufferAsync(MaxBytes, token).ConfigureAwait(false);
-        var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
-        using var reader = new StringReader(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+        // Read from the bounded buffer without making a second byte array and a full UTF-16 copy.
+        using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false);
+        var header = reader.ReadLine()?.TrimStart('\uFEFF');
+        if (header == null || !header.StartsWith("TITLES = ", StringComparison.Ordinal) ||
+            !header.Contains("type: PS3", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Unexpected PS3 title catalog header.");
         var titles = new Dictionary<string, string>(StringComparer.Ordinal);
         while (reader.ReadLine() is { } line)
         {
@@ -86,8 +92,13 @@ internal sealed class GameCoverCatalog(HttpClient client, TimeProvider clock)
                 continue;
 
             var key = Normalize(line[12..]);
-            if (key.Length > 0)
-                titles[id.ToUpperInvariant()] = key;
+            if (key.Length == 0)
+                continue;
+
+            // Quarantine only conflicting IDs. An empty key also prevents guessing by name.
+            id = id.ToUpperInvariant();
+            if (!titles.TryAdd(id, key) && titles[id] != key)
+                titles[id] = "";
         }
         if (titles.Count == 0)
             throw new InvalidDataException("Empty PS3 title catalog.");

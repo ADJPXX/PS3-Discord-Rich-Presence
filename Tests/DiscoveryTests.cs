@@ -69,6 +69,27 @@ public sealed class DiscoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task SetupKeepsSaveFailureVisibleDuringDiscoveryCooldown()
+    {
+        const string ambiguous = """{"Ip":"","Ip":"invalid"}""";
+        await File.WriteAllTextAsync(PathToConfig, ambiguous);
+        await using var discovery = new ConsoleDiscovery((_, _) => Task.FromResult(new DiscoveryResult(Found, "Found")));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var notices = new List<string>();
+        var config = await ConfigService.ReadJsonAsync(PathToConfig, TimeSpan.FromMilliseconds(10), (message, _) =>
+        {
+            notices.Add(message);
+            if (notices.Count == 3)
+                File.WriteAllText(PathToConfig, Valid);
+        }, stop.Token, discovery: discovery);
+
+        Assert.Equal(Old.ToString(), config.Ps3Ip);
+        Assert.Contains("only once", notices[1]);
+        Assert.Contains("only once", notices[2]);
+        Assert.DoesNotContain("Found", notices[2]);
+    }
+
+    [Fact]
     public async Task ChangedIpIsConfirmedBeforeSwitchAndPersistsWithAllOtherKeys()
     {
         await File.WriteAllTextAsync(PathToConfig, Valid);
@@ -101,6 +122,8 @@ public sealed class DiscoveryTests : IDisposable
     [InlineData("<html>Some router</html>")]
     [InlineData("<a href='/cpursx.ps3?up'>CPU: 50°C RSX: 55°C</a>")]
     [InlineData("<title>webMAN MOD</title>")]
+    [InlineData("<title>webMAN</title><!-- /cpursx.ps3?up --><a href='/games.ps3'>MEM: 199 KB (XMB)</a>")]
+    [InlineData("<title>webMAN</title><a href='/cpursx.ps3?up'>Open status</a>")]
     public async Task UnverifiedPageCannotReplaceAddress(string html)
     {
         await File.WriteAllTextAsync(PathToConfig, Valid);
@@ -110,6 +133,7 @@ public sealed class DiscoveryTests : IDisposable
         for (int i = 0; i < 4; i++)
             Assert.Null((await web.ReadWithDiscoveryAsync(config, discovery, PathToConfig, default)).Game);
         Assert.Equal(Old.ToString(), config.Ps3Ip);
+        Assert.Contains("Could not confirm", discovery.Notice);
         Assert.Equal(Valid, await File.ReadAllTextAsync(PathToConfig));
     }
 
@@ -158,6 +182,24 @@ public sealed class DiscoveryTests : IDisposable
         }
         Assert.Equal(1, attempts);
         Assert.Null(discovery.Check(Old.ToString(), default));
+        Assert.Equal(2, attempts);
+    }
+
+    [Fact]
+    public async Task IndependentSearchCancellationDoesNotDisableFutureSearches()
+    {
+        var clock = new LocalClock();
+        var attempts = 0;
+        await using var discovery = new ConsoleDiscovery((_, _) => ++attempts == 1
+            ? Task.FromCanceled<DiscoveryResult>(new CancellationToken(true))
+            : Task.FromResult(new DiscoveryResult(Found, "Found")), clock);
+
+        Assert.Null(discovery.Check(Old.ToString(), default));
+        Assert.Null(discovery.Check(Old.ToString(), default));
+        Assert.Contains("timed out", discovery.Notice);
+        clock.Seconds += 300;
+        Assert.Null(discovery.Check(Old.ToString(), default));
+        Assert.Equal(Found, discovery.Check(Old.ToString(), default));
         Assert.Equal(2, attempts);
     }
 

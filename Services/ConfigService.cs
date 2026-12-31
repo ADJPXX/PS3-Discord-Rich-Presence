@@ -10,6 +10,14 @@ public static class ConfigService
 {
     internal static string JsonPath { get; } = Path.Combine(AppContext.BaseDirectory, "PS3config.json");
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    // StreamReader's BOM detection switches to a replacement decoder. Reject damaged
+    // input before discovery can persist replacement characters into the user's file.
+    private static readonly Encoding[] BomEncodings =
+    [
+        new UTF32Encoding(false, true, true), new UTF32Encoding(true, true, true),
+        new UnicodeEncoding(false, true, true), new UnicodeEncoding(true, true, true),
+        new UTF8Encoding(true, true)
+    ];
     private static readonly JsonSerializerOptions TemplateOptions = new() { WriteIndented = true };
     // Task.Delay's maximum finite timeout is UInt32.MaxValue - 1 milliseconds.
     internal const int MaximumDelaySeconds = (int)((uint.MaxValue - 1L) / 1000);
@@ -30,8 +38,8 @@ public static class ConfigService
         string path, TimeSpan pollInterval, Action<string, bool> onWaiting, CancellationToken token,
         Func<string, CancellationToken, Task<string>>? readText = null, ConsoleDiscovery? discovery = null)
     {
-        readText ??= ReadSnapshotAsync;
         (string Message, bool HideToTray)? lastNotice = null;
+        var awaitingTemplate = false;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -42,7 +50,10 @@ public static class ConfigService
                 try
                 {
                     // On Windows this sharing mode excludes an in-place writer for the entire read.
-                    var json = await readText(path, token).ConfigureAwait(false);
+                    var json = readText == null
+                        ? (await ReadSnapshotAsync(path, token).ConfigureAwait(false)).Text
+                        : await readText(path, token).ConfigureAwait(false);
+                    awaitingTemplate = false;
                     using var document = JsonDocument.Parse(json);
                     Config? config;
                     try
@@ -67,7 +78,10 @@ public static class ConfigService
                         if (ip == null)
                             throw new InvalidDataException($"{discovery.Notice} Enter a valid IP address in Ip.");
                         if (await SaveAddressAsync(path, config.Ps3Ip, ip, token).ConfigureAwait(false) is { } error)
+                        {
+                            discovery.ReportFailure(error);
                             throw new InvalidDataException(error);
+                        }
                         continue; // Read back the committed file, including other settings.
                     }
                     if (discovery != null)
@@ -84,7 +98,14 @@ public static class ConfigService
                 catch (FileNotFoundException)
                 {
                     await InstallTemplateAsync(path, token).ConfigureAwait(false);
-                    continue;
+                    // Read a new template immediately, but throttle retries if it
+                    // repeatedly disappears or a dangling link occupies the path.
+                    if (!awaitingTemplate)
+                    {
+                        awaitingTemplate = true;
+                        continue;
+                    }
+                    message = "The configuration file is still missing.";
                 }
             }
             catch (JsonException ex)
@@ -153,7 +174,7 @@ public static class ConfigService
         };
     }
 
-    private static async Task<string> ReadSnapshotAsync(string path, CancellationToken token)
+    private static async Task<(string Text, Encoding Encoding)> ReadSnapshotAsync(string path, CancellationToken token)
     {
         await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 4096, useAsync: true);
@@ -164,8 +185,50 @@ public static class ConfigService
         await file.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
         if (file.ReadByte() != -1)
             throw new InvalidDataException("The file changed while it was being read.");
-        using var reader = new StreamReader(new MemoryStream(bytes), StrictUtf8, detectEncodingFromByteOrderMarks: true);
-        return reader.ReadToEnd();
+        // Match UTF-32 before UTF-16 since the little-endian preambles overlap.
+        var encoding = BomEncodings.FirstOrDefault(e => bytes.AsSpan().StartsWith(e.Preamble)) ?? StrictUtf8;
+        return (encoding.GetString(bytes.AsSpan(encoding.Preamble.Length)), encoding);
+    }
+
+    private static string UpdateAddress(string json, IPAddress address)
+    {
+        // Only replace the top-level value. Re-serializing the entire document would
+        // change user formatting and can expand non-ASCII settings beyond 64 KiB.
+        var bytes = StrictUtf8.GetBytes(json);
+        var reader = new Utf8JsonReader(bytes);
+        reader.Read(); // Already validated as a Config object.
+        var afterBrace = (int)reader.BytesConsumed;
+        reader.Read();
+        var firstToken = (int)reader.TokenStartIndex;
+        var hasProperties = reader.TokenType == JsonTokenType.PropertyName;
+        var start = -1;
+        var end = -1;
+        while (reader.TokenType == JsonTokenType.PropertyName)
+        {
+            var isAddress = reader.ValueTextEquals("Ip"u8);
+            reader.Read();
+            if (isAddress)
+            {
+                if (start >= 0)
+                    throw new InvalidDataException("Specify the Ip property only once.");
+                start = (int)reader.TokenStartIndex;
+                end = (int)reader.BytesConsumed;
+            }
+            reader.Skip();
+            reader.Read();
+        }
+
+        var value = JsonSerializer.Serialize(address.ToString());
+        if (start < 0)
+        {
+            // Insert the missing key first, mirroring the existing newline and indentation.
+            start = end = afterBrace;
+            var indent = StrictUtf8.GetString(bytes.AsSpan(afterBrace, firstToken - afterBrace));
+            if (!hasProperties && indent.Contains('\n'))
+                indent += "  ";
+            value = indent + (indent.Length == 0 ? "\"Ip\":" : "\"Ip\": ") + value + (hasProperties ? "," : "");
+        }
+        return StrictUtf8.GetString(bytes.AsSpan(0, start)) + value + StrictUtf8.GetString(bytes.AsSpan(end));
     }
 
     internal static async Task<string?> SaveAddressAsync(string path, string? previous, IPAddress address,
@@ -176,15 +239,13 @@ public static class ConfigService
         {
             // Preserve unknown keys, legacy settings and edits to unrelated fields.
             var snapshot = await ReadSnapshotAsync(path, token).ConfigureAwait(false);
-            var config = JsonSerializer.Deserialize<Config>(snapshot);
+            var config = JsonSerializer.Deserialize<Config>(snapshot.Text);
             if (config == null || !config.AutoDetectIp || config.Ps3Ip != previous)
                 return "The IP or discovery setting changed. Reload configuration.";
-            var json = System.Text.Json.Nodes.JsonNode.Parse(snapshot)!.AsObject();
-            json["Ip"] = address.ToString();
-            var updated = json.ToJsonString(TemplateOptions);
-            if (StrictUtf8.GetByteCount(updated) > MaximumFileBytes)
+            var updated = UpdateAddress(snapshot.Text, address);
+            if (snapshot.Encoding.GetByteCount(updated) + snapshot.Encoding.Preamble.Length > MaximumFileBytes)
                 return "Saving the new IP would exceed the 64 KiB limit.";
-            await File.WriteAllTextAsync(staging, updated, StrictUtf8, token).ConfigureAwait(false);
+            await File.WriteAllTextAsync(staging, updated, snapshot.Encoding, token).ConfigureAwait(false);
             if (await ReadSnapshotAsync(path, token).ConfigureAwait(false) != snapshot)
                 return "Configuration changed during discovery. Reload configuration.";
             token.ThrowIfCancellationRequested();
